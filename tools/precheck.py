@@ -1,6 +1,6 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
-"""chanlun-tdx 提交前静态校验：Rust 括号平衡 / 公式结构 / mark 越界 / 忽略规则。"""
+"""chanlun-tdx 提交前静态校验：Rust 括号平衡 / 公式结构 / mark 越界 / 忽略规则 / 凭证。"""
 import re
 import pathlib
 import sys
@@ -12,19 +12,76 @@ if hasattr(sys.stdout, "reconfigure"):
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 FAIL = []
 
+RUST_FILES = ["src/lib.rs", "src/chan.rs", "tests/parity.rs", "tests/perf.rs"]
+
+
+def strip_rust(src: str) -> str:
+    """去掉注释与字符串/字符字面量，只留代码——括号计数才不会被它们里面的括号干扰。
+
+    逐字符状态机处理转义。旧做法是「正则先删注释、再删字符串」，两者互相误伤：
+    字符串里的 `//`（如 URL）会被当成注释起点，注释里的引号又会被当成字符串起点。
+    """
+    out = []
+    i, n = 0, len(src)
+    while i < n:
+        c = src[i]
+        two = src[i : i + 2]
+        if two == "//":  # 行注释（含 /// 与 //! 文档注释）
+            j = src.find("\n", i)
+            i = n if j < 0 else j  # 保留换行
+        elif two == "/*":  # 块注释，可嵌套
+            depth, i = 1, i + 2
+            while i < n and depth:
+                if src.startswith("/*", i):
+                    depth, i = depth + 1, i + 2
+                elif src.startswith("*/", i):
+                    depth, i = depth - 1, i + 2
+                else:
+                    i += 1
+        elif c in "rb" and not (out and (out[-1].isalnum() or out[-1] == "_")) and re.match(
+            r'#*"', src[i + 1 : i + 40]
+        ):  # 原始字符串 r"…" / r#"…"#（前一个字符不能是标识符字符，排除 var/for 等）
+            m = re.match(r'#*"', src[i + 1 :])
+            close = '"' + m.group(0)[:-1]
+            j = src.find(close, i + 1 + len(m.group(0)))
+            i = n if j < 0 else j + len(close)
+        elif c == '"' or c == "'":
+            q = c
+            if q == "'" and not re.match(r"(\\.|[^\\'])'", src[i + 1 :]):
+                out.append(c)  # 生命周期标注（'a / 'static），不是字符字面量
+                i += 1
+                continue
+            i += 1
+            while i < n:  # 普通字符串 / 字符字面量：走到未转义的同类引号
+                if src[i] == "\\":
+                    i += 2
+                elif src[i] == q:
+                    i += 1
+                    break
+                else:
+                    i += 1
+        else:
+            out.append(c)
+            i += 1
+    return "".join(out)
+
 
 def check_rust_balance():
-    print("=== 1) Rust 括号平衡 ===")
-    for p in ["src/lib.rs", "src/chan.rs"]:
-        s = (ROOT / p).read_text(encoding="utf-8")
-        s = re.sub(r"//[^\n]*", "", s)
-        s = re.sub(r"/\*.*?\*/", "", s, flags=re.S)
-        s = re.sub(r'"(?:\\.|[^"\\])*"', '""', s)
-        s = re.sub(r"'(?:\\.|[^'\\])'", "''", s)
-        for a, b in (("{", "}"), ("(", ")"), ("[", "]")):
-            if s.count(a) != s.count(b):
-                FAIL.append(f"{p} {a}{b} 不平衡 {s.count(a)}/{s.count(b)}")
-        print(f"  {p}: braces={s.count('{')} parens={s.count('(')}")
+    print("=== 1) Rust 括号平衡（状态机去注释/字符串）===")
+    for p in RUST_FILES:
+        code = strip_rust((ROOT / p).read_text(encoding="utf-8"))
+        pairs, min_depth = (("{", "}"), ("(", ")"), ("[", "]")), 0
+        for a, b in pairs:
+            if code.count(a) != code.count(b):
+                FAIL.append(f"{p} {a}{b} 不平衡 {code.count(a)}/{code.count(b)}")
+        # 只数个数会漏掉 "}…{" 这类先闭后开；逐步求深度，任何时刻都不得为负
+        depth = 0
+        for ch in code:
+            depth += (ch in "({[") - (ch in ")}]")
+            min_depth = min(min_depth, depth)
+        if min_depth < 0:
+            FAIL.append(f"{p} 括号先闭后开（最小深度 {min_depth}）")
+        print(f"  {p}: braces={code.count('{')} parens={code.count('(')} 最小深度={min_depth}")
 
 
 def check_formulas():
@@ -108,7 +165,10 @@ def check_ignore():
     ]
     must_keep = [
         "src/lib.rs", "src/chan.rs", "README.md", "AGENTS.md",
-        "Cargo.toml", "tests/parity.rs", ".github/workflows/build.yml",
+        "Cargo.toml", "Cargo.lock", ".cargo/config.toml",
+        "tests/parity.rs", "tests/perf.rs",
+        ".github/workflows/build.yml", ".github/workflows/cache-clean.yml",
+        "tools/precheck.py", "tools/smoke_dll.py", "tools/gen_fixture.py",
         "formulas/缠论主图显示.txt", "formulas/缠论条件选股.txt",
         "formulas/缠论力度副图.txt",
     ]
@@ -180,6 +240,28 @@ def check_no_report_tracked():
     if bad:
         FAIL.append(f"版本库内仍有报告/规划文件: {bad}")
     print(f"  跟踪文件总数={len(tracked)}, 疑似报告/规划文件={'无' if not bad else bad}")
+    return tracked
+
+
+def check_no_secrets(tracked):
+    """本项目用 PAT 推送 GitHub；凭证一旦进了提交，公开仓库 = 立刻泄露（删提交也来不及）。"""
+    print("=== 8) 凭证扫描（跟踪文件中不得出现 token / 私钥）===")
+    pat = re.compile(
+        r"gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}"
+        r"|AKIA[0-9A-Z]{16}|-----BEGIN [A-Z ]*PRIVATE KEY-----"
+    )
+    hits = []
+    for f in tracked:
+        try:
+            text = (ROOT / f).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        m = pat.search(text)
+        if m:
+            hits.append(f"{f}（{m.group(0)[:8]}…）")
+    if hits:
+        FAIL.append(f"跟踪文件中疑似含凭证: {hits}")
+    print(f"  疑似凭证={'无' if not hits else hits}")
 
 
 if __name__ == "__main__":
@@ -188,8 +270,9 @@ if __name__ == "__main__":
     check_marks()
     check_var_defs()
     check_ignore()
-    check_no_report_tracked()
+    tracked = check_no_report_tracked()
     check_not_usage()
+    check_no_secrets(tracked)
     print()
     if FAIL:
         print("结果: FAIL")
