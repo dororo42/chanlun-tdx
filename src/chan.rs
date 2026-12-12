@@ -1,4 +1,4 @@
-//! chan.rs — 缠论核心（移植自 YuYuKunKun/chanlun.py，口径见 docs/semantics.md）。
+//! chan.rs — 缠论核心（移植自 YuYuKunKun/chanlun.py，口径文档 docs/semantics.md 仅本地保留、不入库）。
 //!
 //! 批处理实现，以 tests/fixtures/parity_*.json（Python 参考实现输出）为对齐契约：
 //! K线合并 → 分型 → 笔 → 笔中枢 → 线段 → 线段中枢 → MACD → 买卖点。
@@ -267,13 +267,20 @@ fn equal_f(a: f64, b: f64) -> bool {
 
 /// 笔端点划分（chan.py L4772 `笔.分析` 批处理等价；默认配置：
 /// 笔内元素数量=5、笔弱化=False、笔次级成笔=False、笔内相同终点取舍=False）
+///
+/// 前置条件：`fxs` 按缠K序号 `k` **严格升序**（`collect_fractals` 的输出恒满足）。
 pub fn build_strokes(ks: &[ChanK], fxs: &[Fx]) -> Vec<Fx> {
     if fxs.is_empty() {
         return vec![];
     }
     const MIN_K: usize = 5;
     let mut eps: Vec<Fx> = Vec::new();
-    let pos = |k: usize| fxs.iter().position(|x| x.k == k);
+    // 分型定位走二分。旧实现用 `iter().position` 从头线性扫描，整体 O(F²)：
+    // 10 万根K线（约 2.7 万分型）单次 600ms+、20 万根 2s+，分钟级图表每次行情刷新都卡顿；
+    // 改二分后分别是 7.5ms / 13ms（tests/perf.rs 护栏）。
+    let pos = |k: usize| fxs.binary_search_by_key(&k, |x| x.k).ok();
+    // 「跳到右分型」的落点 = 首个 k >= 目标 的下标；没有则 fxs.len()（循环结束）
+    let jump = |k: usize| fxs.partition_point(|x| x.k < k);
     let mut guard = 0usize; // 防御性迭代上限
     let mut i = 0usize;
     while i < fxs.len() {
@@ -288,7 +295,9 @@ pub fn build_strokes(ks: &[ChanK], fxs: &[Fx]) -> Vec<Fx> {
                 i += 1;
             }
             Some(l) if l.top != f.top => {
-                let span = f.k - l.k + 1;
+                // 不变量保证 f.k > l.k；saturating 让 release（已开 overflow-checks）
+                // 与 debug 在意外违反时行为一致：跨度退化为 1 → 走「不成笔」分支
+                let span = f.k.saturating_sub(l.k) + 1;
                 let mut handled = false;
                 if span >= MIN_K {
                     // 起点修正（L4826-4839 文官）：同型实际极值不是 l 时，
@@ -305,7 +314,7 @@ pub fn build_strokes(ks: &[ChanK], fxs: &[Fx]) -> Vec<Fx> {
                             if more {
                                 eps.pop();
                                 let wj = extreme_k(ks, l.k, start_ext, !l.top, false);
-                                i = fxs.iter().position(|x| x.k >= wj).unwrap_or(fxs.len());
+                                i = jump(wj);
                                 continue;
                             }
                         }
@@ -328,7 +337,7 @@ pub fn build_strokes(ks: &[ChanK], fxs: &[Fx]) -> Vec<Fx> {
                 if !handled {
                     // 不成笔：丢弃当前分型，跳到其"右"分型（L4859-4862 跳右递归的批处理等价）
                     let wj = f.k + 2; // 右 = 中.序号+1 的缠K 再 +1（右分型的中）
-                    i = fxs.iter().position(|x| x.k >= wj).unwrap_or(fxs.len());
+                    i = jump(wj);
                     continue;
                 }
                 i += 1;
@@ -348,7 +357,7 @@ pub fn build_strokes(ks: &[ChanK], fxs: &[Fx]) -> Vec<Fx> {
                         i += 1;
                     } else {
                         let wj = extreme_k(ks, l.k, f.k, !l.top, false);
-                        i = fxs.iter().position(|x| x.k >= wj).unwrap_or(fxs.len());
+                        i = jump(wj);
                     }
                 } else {
                     i += 1;
@@ -609,11 +618,17 @@ struct FeatScan {
 /// 特征序列静态分析（L5135-5187）+ 逐笔终止检查（L5314-5330/L5419-5421）
 /// 流式语义：每根笔处理（同向→可能分型替换；反向→合并/新建）后，
 /// 立即检查末三特征是否构成终止分型（向上段=顶，向下段=底）。
-fn scan_features(bis: &[Line], seg_bis: &[usize], dir_up: bool, prev_gap: bool) -> FeatScan {
+/// `view` = 参与扫描的笔下标区间（半开，按值传入，不分配）。
+fn scan_features(
+    bis: &[Line],
+    view: std::ops::Range<usize>,
+    dir_up: bool,
+    prev_gap: bool,
+) -> FeatScan {
     let mut feats: Vec<FeatElem> = Vec::new();
     let mut terminated: Option<(usize, bool, usize)> = None;
     let merge_ni = prev_gap; // 老阳/老阴 且未开"忽视"开关（L5145-5150）
-    for &bi in seg_bis {
+    for bi in view {
         let b = &bis[bi];
         if b.dir_up == dir_up {
             // 同向笔：分型替换检查（L5155-5172），特征序列<3 时直接跳过。
@@ -765,8 +780,7 @@ pub fn build_segments(bis: &[Line]) -> Vec<Segment> {
         }
         // 首段方向 = 首笔方向；后续段起点笔的方向即新段方向（L6076-6077 分割序列的后序列）
         let dir_up = bis[i].dir_up;
-        let view: Vec<usize> = (feat_from..bis.len()).collect();
-        let scan = scan_features(bis, &view, dir_up, prev_gap);
+        let scan = scan_features(bis, feat_from..bis.len(), dir_up, prev_gap);
         match scan.terminated {
             // 终止笔为序列最后一笔时，其右特征不完整（右端临时分型所致），不构成有效终止；
             // mid_wen 必须 > i（前进性）：否则 i = mid_wen 后 view 不变 → 死循环。
@@ -823,8 +837,9 @@ pub fn build_segments(bis: &[Line]) -> Vec<Segment> {
                     });
                     if breakthrough {
                         // 重扫前段起点：合并后不得出现更晚的新终止（否则前段原终止有效，非突破）
-                        let view_chk: Vec<usize> = (prev.start_bi..bis.len()).collect();
-                        let new_term = scan_features(bis, &view_chk, prev.dir_up, false).terminated;
+                        let new_term =
+                            scan_features(bis, prev.start_bi..bis.len(), prev.dir_up, false)
+                                .terminated;
                         let prev_still_valid = match new_term {
                             Some((chk_end, _, _)) => {
                                 chk_end > prev.end_bi && chk_end < bis.len() - 1
@@ -936,13 +951,16 @@ pub fn macd(closes: &[f64], fast: usize, slow: usize, signal: usize) -> MacdOut 
 /// 区间 MACD 柱面积（chan.py L3112 `K线.获取MACD`）
 /// mode_total=true → "总"（阳+|阴|）；false → 按方向取"阳"(up)/"阴"(down)
 pub fn macd_area(hist: &[f64], a: usize, b: usize, up_dir: bool, mode_total: bool) -> f64 {
-    let mut yang = 0.0;
-    let mut yin = 0.0;
-    for &v in &hist[a..=b] {
-        if v >= 0.0 {
-            yang += v;
-        } else {
-            yin += v;
+    // 越界硬化：b 超出 hist 或 a > b 时按截断/空区间处理，不 panic
+    let end = b.min(hist.len().saturating_sub(1));
+    let (mut yang, mut yin) = (0.0, 0.0);
+    if a <= end {
+        for &v in &hist[a..=end] {
+            if v >= 0.0 {
+                yang += v;
+            } else {
+                yin += v;
+            }
         }
     }
     if mode_total {
@@ -955,7 +973,7 @@ pub fn macd_area(hist: &[f64], a: usize, b: usize, up_dir: bool, mode_total: boo
 }
 
 /// 买卖点（chan.py 观察者.识别买卖点 为占位 L7296；按标准缠论规则实现，
-/// 规则见 docs/semantics.md §7）
+/// 规则见本地 docs/semantics.md §7）
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Mmd {
     Buy1,

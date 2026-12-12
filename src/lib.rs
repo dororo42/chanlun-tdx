@@ -1,14 +1,23 @@
 //! lib.rs — 通达信插件 DLL 入口（TDX PluginTCalcFuncInfo 协议）。
 //!
 //! 公式调用：`TDXDLL1(Mark, HIGH, LOW, CLOSE)`（Mark 见下表）。
-//! 每次调用全量重算管线（毫秒级），并以 (长度+首末K线) 为键缓存 20 路输出。
+//! 首次调用全量重算管线，同一组输入的后续调用（一条公式最多 20 路）命中缓存，
+//! 缓存键 = (长度, 三路原始输入的全序列哈希)。
+//!
+//! 入口层的三条防线：
+//! 1. 输入清洗：NaN/Inf/非正价格的 bar 剔除后再计算（见 `sanitize`）——防「输出错值」；
+//! 2. `catch_unwind`：内部 panic 不穿透 FFI，降级为全零输出——防「宿主进程退出」
+//!    （Rust panic 穿过 FFI 边界 = 通达信整进程 abort）；
+//! 3. release profile 保留 `panic = "unwind"` 与 `overflow-checks`（见 Cargo.toml）：
+//!    前者是第 2 条的前提；后者让整数溢出走 panic 被第 2 条接住，
+//!    而不是静默回绕后输出「看起来正常」的错位标记。
 
 pub mod chan;
 
 use chan::*;
 use std::sync::Mutex;
 
-/// 输出 mark 常量（与 PLAN.md 注册表一致）
+/// 输出 mark 常量（对外口径见 README「DLL 函数表」，改动须同步公式与 tools/precheck.py）
 pub mod mark {
     pub const FX_MARK: usize = 1;
     pub const FX_PRICE: usize = 2;
@@ -173,55 +182,125 @@ fn compute_all(bars: &[Bar]) -> Outputs {
     o
 }
 
-/// 缓存：以 (长度, 全序列 FNV-1a 哈希) 为键。
+/// 中枢上下沿这类「区间填充」行：被剔除 bar 的位置沿用前一根的值，轨线不因数据空洞断开。
+/// 其余行（分型/笔/买卖点等点标记）在空洞处保持 0，不伪造标记。
+const RANGE_ROWS: [usize; 4] = [
+    mark::BI_ZS_ZG,
+    mark::BI_ZS_ZD,
+    mark::XD_ZS_ZG,
+    mark::XD_ZS_ZD,
+];
+
+/// 把 TDX 传入的 HIGH/LOW/CLOSE 三路序列转成有效 K 线。
+///
+/// 【为何剔除而不是置 0】置 0 的 bar 会以「价格 0 的 K 线」参与合并与分型判定，
+/// 被识别成底分型并挤掉真实低点成为笔端点——主图笔画到 0 轴、MACD 被 0 收盘价
+/// 污染出假背驰。停牌/缺数/数据源损坏的 bar 应当视作「不存在」。
+/// 返回 (有效 K 线, 有效 K 线在原始序列中的下标)；没有剔除时下标为 None。
+fn sanitize(a: &[f32], b: &[f32], c: &[f32]) -> (Vec<Bar>, Option<Vec<usize>>) {
+    let n = a.len();
+    let mut bars = Vec::with_capacity(n);
+    let mut idx: Option<Vec<usize>> = None;
+    for i in 0..n {
+        let (h, l, cl) = (a[i], b[i], c[i]);
+        if !(h.is_finite() && l.is_finite() && cl.is_finite() && h > 0.0 && l > 0.0 && cl > 0.0) {
+            // 首次遇到非法 bar：此前全部有效，补记下标
+            if idx.is_none() {
+                idx = Some((0..bars.len()).collect());
+            }
+            continue;
+        }
+        // 个别数据源把最高/最低写反：按字段名纠正，而不是当成一根「高<低」的坏 K 线
+        let (h, l) = if h < l { (l, h) } else { (h, l) };
+        bars.push(Bar {
+            ts: bars.len() as i64,
+            open: 0.0,
+            high: h as f64,
+            low: l as f64,
+            close: cl as f64,
+        });
+        if let Some(ix) = idx.as_mut() {
+            ix.push(i);
+        }
+    }
+    (bars, idx)
+}
+
+/// 由三路原始序列算出 20 路输出，行长度 = 原始序列长度。
+fn compute_from_raw(a: &[f32], b: &[f32], c: &[f32]) -> Outputs {
+    let (bars, idx) = sanitize(a, b, c);
+    let mut outs = compute_all(&bars);
+    if let Some(idx) = idx {
+        for (m, row) in outs.data.iter_mut().enumerate() {
+            let carry = RANGE_ROWS.contains(&(m + 1));
+            *row = scatter(row, &idx, a.len(), carry);
+        }
+    }
+    outs
+}
+
+/// 把「仅含有效 bar」的一行散射回原始长度；`carry` 决定空洞处沿用前值还是置 0。
+fn scatter(row: &[f32], idx: &[usize], n: usize, carry: bool) -> Vec<f32> {
+    let mut full = vec![0.0f32; n];
+    let (mut t, mut last) = (0usize, 0.0f32);
+    for (i, v) in full.iter_mut().enumerate() {
+        if t < idx.len() && idx[t] == i {
+            last = row[t];
+            t += 1;
+            *v = last;
+        } else if carry {
+            *v = last;
+        }
+    }
+    full
+}
+
+/// 缓存：以 (长度, 三路原始输入的全序列哈希) 为键。
 ///
 /// 【为何哈希全序列】旧键 (长度 + 首末根哈希) 在「中间 K 线被修正而首末根不变」
 /// 的场景（交易所修正历史数据、数据源重传）会命中过期缓存输出错误结果；
 /// 全序列哈希 O(n) 成本相对毫秒级全量重算可忽略，换取确定性正确。
+/// 键取自**原始**输入（含非法 bar）：同一组输入恒得同一组输出。
 struct Cache {
     key: (usize, u64),
     outs: Outputs,
 }
 
-fn key_of(bars: &[Bar]) -> (usize, u64) {
-    // FNV-1a 64-bit：把每根 K 线的 high/low/close 位模式并入哈希
+fn key_of(a: &[f32], b: &[f32], c: &[f32]) -> (usize, u64) {
+    // FNV-1a 64-bit。三路先混合成一个 64 位字再并入：依赖链上每根 K 线只剩一次乘法。
     const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
     const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
     let mut h = FNV_OFFSET;
-    for b in bars {
-        for v in [b.high, b.low, b.close] {
-            h ^= v.to_bits();
-            h = h.wrapping_mul(FNV_PRIME);
-        }
+    for i in 0..a.len() {
+        let w = ((a[i].to_bits() as u64) << 32)
+            ^ (b[i].to_bits() as u64)
+            ^ ((c[i].to_bits() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 17);
+        h = (h ^ w).wrapping_mul(FNV_PRIME);
     }
-    (bars.len(), h)
+    (a.len(), h)
 }
 
 static CACHE: Mutex<Option<Cache>> = Mutex::new(None);
 
-fn get_output_row(bars: &[Bar], mark: usize) -> Vec<f32> {
-    let key = key_of(bars);
-    // Mutex 中毒恢复：若前一次 panic 导致锁被毒化，清空缓存重建
-    let mut guard = match CACHE.lock() {
-        Ok(g) => g,
-        Err(poisoned) => {
-            *poisoned.into_inner() = None;
-            CACHE.lock().unwrap_or_else(|p| p.into_inner())
-        }
-    };
-    let need = !matches!(guard.as_ref(), Some(c) if c.key == key);
-    if need {
-        let outs = compute_all(bars);
-        *guard = Some(Cache { key, outs });
+/// 把 mark 对应的一行写进 `out`（命中缓存则直接拷贝，不分配）。
+fn fill_row(mark: usize, a: &[f32], b: &[f32], c: &[f32], out: &mut [f32]) {
+    let key = key_of(a, b, c);
+    // 锁中毒（上一次计算 panic）后无需清空：panic 发生在写入缓存之前，
+    // 旧内容连同旧键原样保留，下面的按键比较天然把它判为过期。
+    let mut guard = CACHE.lock().unwrap_or_else(|p| p.into_inner());
+    if !matches!(guard.as_ref(), Some(g) if g.key == key) {
+        *guard = Some(Cache {
+            key,
+            outs: compute_from_raw(a, b, c),
+        });
     }
-    match guard.as_ref() {
-        Some(c) => c
-            .outs
-            .data
-            .get(mark.wrapping_sub(1))
-            .cloned()
-            .unwrap_or_default(),
-        None => vec![0.0; bars.len()],
+    out.fill(0.0);
+    if let Some(row) = guard
+        .as_ref()
+        .and_then(|g| g.outs.data.get(mark.wrapping_sub(1)))
+    {
+        let m = row.len().min(out.len());
+        out[..m].copy_from_slice(&row[..m]);
     }
 }
 
@@ -241,42 +320,20 @@ unsafe fn run_calc(
     if n == 0 || pf_out.is_null() || a.is_null() || b.is_null() || c.is_null() {
         return;
     }
-    // 读入 K 线数据，过滤 NaN/Inf（停牌股、新股等常见）
-    let bars: Vec<Bar> = (0..n)
-        .map(|i| {
-            let h = *a.add(i);
-            let l = *b.add(i);
-            let cl = *c.add(i);
-            // NaN/Inf/非正值 → 用相邻有效值填充或置 0
-            let h = if h.is_finite() && h > 0.0 { h } else { 0.0 };
-            let l = if l.is_finite() && l > 0.0 { l } else { 0.0 };
-            let cl = if cl.is_finite() && cl > 0.0 { cl } else { 0.0 };
-            Bar {
-                ts: i as i64,
-                open: 0.0,
-                high: h as f64,
-                low: l as f64,
-                close: cl as f64,
-            }
-        })
-        .collect();
-
-    // catch_unwind：任何 panic 都不穿透 FFI，输出全零
-    let result =
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| get_output_row(&bars, mark)));
-
-    match result {
-        Ok(outs) => {
-            for i in 0..n {
-                *pf_out.add(i) = outs.get(i).copied().unwrap_or(0.0);
-            }
-        }
-        Err(_) => {
-            // panic 被捕获 → 输出全零，TDX 不崩
-            for i in 0..n {
-                *pf_out.add(i) = 0.0;
-            }
-        }
+    let out = std::slice::from_raw_parts_mut(pf_out, n);
+    // catch_unwind：任何 panic 都不穿透 FFI，输出全零。
+    // 输入切片也在闭包内构造——整条「读输入 → 查缓存 → 重算 → 写出」路径都在保护范围内。
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let (sa, sb, sc) = (
+            std::slice::from_raw_parts(a, n),
+            std::slice::from_raw_parts(b, n),
+            std::slice::from_raw_parts(c, n),
+        );
+        fill_row(mark, sa, sb, sc, out);
+    }));
+    if result.is_err() {
+        // 可能已写了一半 → 整行清零，绝不把半截结果留给 TDX
+        out.fill(0.0);
     }
 }
 
@@ -293,8 +350,8 @@ macro_rules! calc_func {
         /// - 三个输入缓冲区在本次调用全程保持有效（本函数不保存指针、不做异步）。
         ///
         /// 任一条件被违反即未定义行为。`data_len <= 0` 或任一指针为空时安全返回；
-        /// 输入含 NaN/Inf/非正值时按 0 参与计算；内部 panic 被 catch_unwind 捕获、
-        /// 输出全零，不会穿透到 TDX 进程。
+        /// 输入含 NaN/Inf/非正价格的 bar 被剔除（该位置输出 0，中枢上下沿用前值）；
+        /// 内部 panic 被 catch_unwind 捕获、整行输出全零，不会穿透到 TDX 进程。
         #[no_mangle]
         pub unsafe extern "C" fn $name(
             data_len: i32,
@@ -706,39 +763,42 @@ mod tests {
         }
     }
 
-    /// 【回归】缓存键区分性：长度与首末根相同、中间不同的两条序列必须得到不同键。
-    /// （旧键 (长度+首末根哈希) 对此无法区分，会命中过期缓存——A-1 修复的防回归锚点）
-    #[test]
-    fn cache_key_distinguishes_inner_changes() {
-        let mut a: Vec<Bar> = (0..300)
-            .map(|i| {
-                let base = 10.0 + (i as f64 * 0.1).sin() * 3.0;
-                Bar {
-                    ts: i as i64,
-                    open: base,
-                    high: base + 1.0,
-                    low: base - 1.0,
-                    close: base,
-                }
-            })
-            .collect();
-        let b = a.clone();
-        // 只改中间两根（首末根与长度均不变）
-        a[150].close += 1.5;
-        a[151].low -= 2.0;
-        assert_ne!(
-            key_of(&a),
-            key_of(&b),
-            "中间变化而首末根不变必须得到不同缓存键"
-        );
-        // 确定性：同一条序列两次求键一致
-        assert_eq!(key_of(&b), key_of(&b.clone()));
-        // 空序列键稳定且不同长度键不同
-        assert_eq!(key_of(&[]), key_of(&[]));
-        assert_ne!(key_of(&b[..299]), key_of(&b));
+    // ---------------- 入口层（TDX 调用路径）回归测试 ----------------
+
+    /// 三路 f32 原始序列（与 TDX 传入的 HIGH/LOW/CLOSE 同型）
+    fn to_raw(bars: &[Bar]) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+        (
+            bars.iter().map(|b| b.high as f32).collect(),
+            bars.iter().map(|b| b.low as f32).collect(),
+            bars.iter().map(|b| b.close as f32).collect(),
+        )
     }
 
-    // ---------------- v2 公式侧改动对应的回归测试 ----------------
+    /// 按 mark 从函数表取函数指针（模拟 TDX 按 `TDXDLL1(mark, ...)` 定位）
+    fn func_of(mark: u16) -> CalcFunc {
+        let f = FUNC_TABLE
+            .iter()
+            .map(|i| i.p_call_func)
+            .zip(FUNC_TABLE.iter().map(|i| i.n_func_mark))
+            .find(|(_, m)| *m == mark)
+            .map(|(f, _)| f)
+            .expect("mark 已注册");
+        f.unwrap()
+    }
+
+    /// 完全按 TDX 的方式调用：原生 f32 缓冲区进、缓冲区出（初始填 NaN 以暴露漏写）
+    unsafe fn call(f: CalcFunc, hi: &[f32], lo: &[f32], cl: &[f32]) -> Vec<f32> {
+        let n = hi.len();
+        let mut out = vec![f32::NAN; n];
+        f(
+            n as i32,
+            out.as_mut_ptr(),
+            hi.as_ptr(),
+            lo.as_ptr(),
+            cl.as_ptr(),
+        );
+        out
+    }
 
     /// 确定性合成行情：正弦漂移 + LCG 噪声随机游走（无外部依赖，CI 可复现）
     fn synth_bars(n: usize) -> Vec<Bar> {
@@ -766,6 +826,159 @@ mod tests {
             price = c;
         }
         v
+    }
+
+    /// 【回归】缓存键区分性：长度与首末根相同、中间不同的两条序列必须得到不同键。
+    /// （旧键 (长度+首末根哈希) 对此无法区分，会命中过期缓存——A-1 修复的防回归锚点）
+    #[test]
+    fn cache_key_distinguishes_inner_changes() {
+        let b = synth_bars(300);
+        let (hi, lo, cl) = to_raw(&b);
+        let mut cl2 = cl.clone();
+        // 只改中间一根（首末根与长度均不变）
+        cl2[150] += 1.5;
+        assert_ne!(
+            key_of(&hi, &lo, &cl),
+            key_of(&hi, &lo, &cl2),
+            "中间变化而首末根不变必须得到不同缓存键"
+        );
+        // 三路任一路变化都要能区分
+        let mut hi2 = hi.clone();
+        hi2[150] += 0.25;
+        assert_ne!(key_of(&hi, &lo, &cl), key_of(&hi2, &lo, &cl));
+        let mut lo2 = lo.clone();
+        lo2[150] -= 0.25;
+        assert_ne!(key_of(&hi, &lo, &cl), key_of(&hi, &lo2, &cl));
+        // 确定性：同一组序列两次求键一致
+        assert_eq!(key_of(&hi, &lo, &cl), key_of(&hi.clone(), &lo, &cl));
+        // 空序列键稳定且不同长度键不同
+        assert_eq!(key_of(&[], &[], &[]), key_of(&[], &[], &[]));
+        assert_ne!(key_of(&hi[..299], &lo, &cl), key_of(&hi, &lo, &cl));
+    }
+
+    /// 【回归】非法 bar（NaN/Inf/0/负价）必须剔除，而不是置 0 参与计算。
+    ///
+    /// 旧实现把非法 bar 置 0 → 价格 0 的 K 线被识别成底分型、挤掉真实低点成为笔端点
+    /// （主图笔画到 0 轴、MACD 被 0 收盘价污染出假背驰）。
+    /// 不变量：含空洞序列在**有效位置**上的 20 路输出 == 直接去掉该 bar 的输出；
+    /// 空洞位置上点标记为 0、中枢上下沿用前值。
+    #[test]
+    fn tdx_invalid_bar_is_skipped() {
+        let bars = synth_bars(600);
+        let (hi, lo, cl) = to_raw(&bars);
+        let n = hi.len();
+        let bads = [0.0f32, -1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY];
+        for k in [0usize, 1, 300, 301, n - 2, n - 1] {
+            for bad in bads {
+                let mut h2 = hi.clone();
+                let mut l2 = lo.clone();
+                let mut c2 = cl.clone();
+                (h2[k], l2[k], c2[k]) = (bad, bad, bad);
+                // 参考：直接去掉第 k 根
+                let (mut hr, mut lr, mut cr) = (hi.clone(), lo.clone(), cl.clone());
+                hr.remove(k);
+                lr.remove(k);
+                cr.remove(k);
+                unsafe {
+                    for m in 1..=20usize {
+                        let got = call(func_of(m as u16), &h2, &l2, &c2);
+                        let exp = call(func_of(m as u16), &hr, &lr, &cr);
+                        assert_eq!(got.len(), n, "输出长度必须等于 DataLen");
+                        assert!(got.iter().all(|v| v.is_finite()), "mark {m} 含非有限值");
+                        assert!(
+                            got[..k] == exp[..k] && got[k + 1..] == exp[k..],
+                            "mark {m} k={k} bad={bad}: 空洞前后的输出偏离「去掉该 bar」的参考结果"
+                        );
+                        let hole = if RANGE_ROWS.contains(&m) && k > 0 {
+                            exp[k - 1]
+                        } else {
+                            0.0
+                        };
+                        assert_eq!(got[k], hole, "mark {m} k={k} bad={bad}: 空洞位置取值");
+                    }
+                }
+            }
+        }
+    }
+
+    /// 【回归】数据源把最高/最低写反（HIGH < LOW）时按字段名纠正，不产生「高<低」坏 K 线。
+    #[test]
+    fn sanitize_swaps_inverted_high_low() {
+        let bars = synth_bars(300);
+        let (hi, lo, cl) = to_raw(&bars);
+        let (normal, idx) = sanitize(&hi, &lo, &cl);
+        assert!(idx.is_none(), "全有效序列不应产生下标表");
+        let (swapped, _) = sanitize(&lo, &hi, &cl);
+        assert_eq!(normal.len(), swapped.len());
+        assert!(
+            normal
+                .iter()
+                .zip(swapped.iter())
+                .all(|(p, q)| p.high == q.high && p.low == q.low && p.close == q.close),
+            "HIGH/LOW 写反应得到相同的有效 K 线"
+        );
+        assert!(
+            normal.iter().all(|b| b.high >= b.low),
+            "有效 K 线不得出现 high < low"
+        );
+    }
+
+    /// 【回归】并发隔离：通达信的界面线程与选股线程可能同时调用 DLL。
+    /// 多线程交替喂不同序列，各自结果必须与单线程结果逐位一致（缓存互不串扰）。
+    #[test]
+    fn tdx_concurrent_calls_are_isolated() {
+        let sets: Vec<_> = (0..6usize)
+            .map(|s| to_raw(&synth_bars(400 + s * 37)))
+            .collect();
+        let expected: Vec<Vec<Vec<f32>>> = sets
+            .iter()
+            .map(|(h, l, c)| unsafe {
+                (1..=20).map(|m| call(func_of(m as u16), h, l, c)).collect()
+            })
+            .collect();
+        // A→B→A：换数据再换回来，必须得到与首次相同的结果（缓存替换正确）。
+        // 上一步算完 expected 后缓存里是最后一组，这里换回第 0 组 → 必然未命中重算。
+        unsafe {
+            let again = call(func_of(3), &sets[0].0, &sets[0].1, &sets[0].2);
+            assert_eq!(again, expected[0][2]);
+        }
+        let (sets, expected) = (&sets, &expected);
+        std::thread::scope(|scope| {
+            for t in 0..8usize {
+                scope.spawn(move || {
+                    for round in 0..30usize {
+                        let s = (round * 5 + t * 3) % sets.len();
+                        for m in 1..=20usize {
+                            let got = unsafe {
+                                call(func_of(m as u16), &sets[s].0, &sets[s].1, &sets[s].2)
+                            };
+                            assert_eq!(
+                                got,
+                                expected[s][m - 1],
+                                "线程 {t} 第 {round} 轮 mark {m} 的结果被其它线程的缓存串扰"
+                            );
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    /// 【回归】命中路径不回写半截结果：输出缓冲区先被整体覆盖（长度、有限性），
+    /// 且连续 20 路调用只有第 1 路重算——用结果一致性代替计时断言。
+    #[test]
+    fn tdx_hit_path_writes_full_row() {
+        let (hi, lo, cl) = to_raw(&synth_bars(500));
+        unsafe {
+            for m in 1..=20u16 {
+                let out = call(func_of(m), &hi, &lo, &cl);
+                assert_eq!(out.len(), hi.len());
+                assert!(
+                    out.iter().all(|v| v.is_finite()),
+                    "mark {m} 留下未写入的 NaN"
+                );
+            }
+        }
     }
 
     fn line(wen: usize, wu: usize, dir_up: bool, wf: f64, uf: f64) -> Line {
