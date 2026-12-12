@@ -1,6 +1,6 @@
 [package]
 name = "chanlun_tdx"
-version = "0.1.0"
+version = "0.2.2"
 edition = "2021"
 license = "MIT"
 description = "Chan theory (Chanlun) engine ported from YuYuKunKun/chanlun.py as a TDX (通达信) plugin DLL"
@@ -8,11 +8,17 @@ description = "Chan theory (Chanlun) engine ported from YuYuKunKun/chanlun.py as
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+# 发布 DLL 跑在用户的通达信进程里，profile 的取舍是「宁可输出全零，不可输出错值或拖垮宿主」。
 [profile.release]
 lto = true
 opt-level = 3
+codegen-units = 1
 # 约束：不得改为 panic = "abort" —— lib.rs 的 catch_unwind FFI 防护依赖 unwind；
-# abort 会让任何内部 panic 直接终止通达信进程（防护失效）。
+# abort 会让任何内部 panic 直接终止通达信进程（防护失效）。显式写出，防止被误改。
+panic = "unwind"
+# 保留整数溢出检查：溢出 → panic → 被 catch_unwind 接住输出全零（fail-safe）。
+# 关掉的话溢出会静默回绕，下标/跨度算错后输出的是「看起来正常」的错位标记（fail-wrong）。
+overflow-checks = true
 
 [dev-dependencies]
 serde = "1"

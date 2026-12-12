@@ -1,0 +1,11 @@
+# 发布 DLL 静态链接 C 运行库（CRT）。
+#
+# MSVC 目标默认动态链接 VCRUNTIME140.dll / MSVCP140.dll，它们随 VC++ Redistributable 分发、
+# 不属于 Windows 自带组件——用户机器上没装时通达信加载 DLL 直接失败（32 位通达信需要的是
+# x86 版运行库，更常缺失）。静态链接后 DLL 只依赖系统自带 DLL，拷过去就能用。
+# 仅影响发布目标；本地测试用的 gnu 工具链本身就是静态 CRT，不受影响。
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.i686-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
