@@ -1,0 +1,33 @@
+name: Cache cleaner
+
+# 分支删除时清掉它的构建缓存。
+# rust-cache 按分支隔离存放；不清理的话，已删分支的缓存要等 7 天未访问才被 GitHub
+# 自动淘汰，期间一直占着仓库的缓存配额。默认分支的缓存靠缓存键
+# （Cargo.toml / Cargo.lock / .cargo 配置的哈希）自然滚动，不需要在这里处理。
+
+on:
+  delete
+
+jobs:
+  cache-clean:
+    if: github.event.ref_type == 'branch'  # 删标签没有缓存可清
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+      BRANCH: ${{ github.event.ref }}
+    steps:
+      - name: Delete caches of the deleted branch
+        run: |
+          ref="refs/heads/$BRANCH"
+          ids=$(gh api --paginate -X GET "repos/{owner}/{repo}/actions/caches" \
+                  -f ref="$ref" -F per_page=100 --jq '.actions_caches[].id')
+          if [ -z "$ids" ]; then
+            echo "no caches for $ref"
+            exit 0
+          fi
+          for id in $ids; do
+            gh api -X DELETE "repos/{owner}/{repo}/actions/caches/$id" && echo "deleted cache $id"
+          done
