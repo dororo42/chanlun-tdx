@@ -115,20 +115,49 @@ fn triple_kind(l: &ChanK, m: &ChanK, r: &ChanK) -> Option<Kind> {
     }
 }
 
+/// 预分配容量；失败时 panic，而不是让 `Vec` 默认的分配失败处理直接 abort。
+/// `run_calc` 的 `catch_unwind` 会把 panic 降级成全零输出：百万根级的超长输入在 32 位
+/// 通达信里可能申请不到整块内存，宿主进程不该因此退出。
+pub(crate) fn reserved<T>(cap: usize) -> Vec<T> {
+    let mut v = Vec::new();
+    if v.try_reserve_exact(cap).is_err() {
+        panic!("chanlun_tdx: 内存不足");
+    }
+    v
+}
+
+/// [`Vec::push`] 的可兜底版本：余量用尽时扩容，失败同样走 panic（见 [`reserved`]）
+pub(crate) fn push_reserved<T>(v: &mut Vec<T>, x: T) {
+    if v.len() == v.capacity() && v.try_reserve((v.len() / 2).max(64)).is_err() {
+        panic!("chanlun_tdx: 内存不足");
+    }
+    v.push(x);
+}
+
+/// 长度 `n` 的零向量（见 [`reserved`]）
+pub(crate) fn zeroed(n: usize) -> Vec<f64> {
+    let mut v = reserved(n);
+    v.resize(n, 0.0);
+    v
+}
+
 /// K线合并（chan.py L3382 `_兼并`）+ 分型标记终态（L3486-3517）
 pub fn merge_and_mark(bars: &[Bar]) -> Vec<ChanK> {
-    let mut ks: Vec<ChanK> = Vec::with_capacity(bars.len() / 2 + 8);
+    let mut ks: Vec<ChanK> = reserved(bars.len() / 2 + 8);
     for (i, b) in bars.iter().enumerate() {
         if ks.is_empty() {
-            ks.push(ChanK {
-                raw_start: i,
-                raw_end: i,
-                mark_bar: i,
-                high: b.high,
-                low: b.low,
-                kind: None,
-                feat: 0.0,
-            });
+            push_reserved(
+                &mut ks,
+                ChanK {
+                    raw_start: i,
+                    raw_end: i,
+                    mark_bar: i,
+                    high: b.high,
+                    low: b.low,
+                    kind: None,
+                    feat: 0.0,
+                },
+            );
             continue;
         }
         let last = ks.len() - 1;
@@ -145,15 +174,18 @@ pub fn merge_and_mark(bars: &[Bar]) -> Vec<ChanK> {
             }
         } else {
             let kind = if r.is_down() { Kind::Down } else { Kind::Up };
-            ks.push(ChanK {
-                raw_start: i,
-                raw_end: i,
-                mark_bar: i,
-                high: b.high,
-                low: b.low,
-                kind: Some(kind),
-                feat: 0.0,
-            });
+            push_reserved(
+                &mut ks,
+                ChanK {
+                    raw_start: i,
+                    raw_end: i,
+                    mark_bar: i,
+                    high: b.high,
+                    low: b.low,
+                    kind: Some(kind),
+                    feat: 0.0,
+                },
+            );
         }
     }
     // 分型标记：逐三元组升序覆盖；右端临时标记规则与流式终态一致（L3494-3512）
@@ -1224,9 +1256,9 @@ pub fn macd(closes: &[f64], fast: usize, slow: usize, signal: usize) -> MacdOut 
     let ks = (slow as f64 - 1.0) / (slow as f64 + 1.0);
     let kg = (signal as f64 - 1.0) / (signal as f64 + 1.0);
     let n = closes.len();
-    let mut dif = vec![0.0; n];
-    let mut dea = vec![0.0; n];
-    let mut hist = vec![0.0; n];
+    let mut dif = zeroed(n);
+    let mut dea = zeroed(n);
+    let mut hist = zeroed(n);
     if n == 0 {
         return MacdOut { dif, dea, hist };
     }
@@ -1364,6 +1396,8 @@ pub fn detect_mmds(lines: &[Line], bi_pivots: &[Pivot], hist: &[f64]) -> Vec<Mmd
         }
     }
     // ---- 一买/一卖：趋势（相邻两中枢同向且区间不重叠）+ 离开段 MACD 面积背驰 ----
+    // 记下离开段的线下标，二买/二卖直接按下标取，不必再按 bar 线性查找
+    let mut one: Vec<(usize, bool)> = Vec::new(); // (离开段线下标, 是否一卖)
     for w in bi_pivots.windows(2) {
         let (a, b) = (&w[0], &w[1]);
         let down_trend = b.zg < a.zd; // 下方中枢 → 向下趋势
@@ -1384,6 +1418,7 @@ pub fn detect_mmds(lines: &[Line], bi_pivots: &[Pivot], hist: &[f64]) -> Vec<Mmd
                         bar: lines[v].wu,
                         kind: Mmd::Buy1,
                     });
+                    one.push((v, false));
                 }
             }
             // 创新高 + 面积收缩 → 一卖
@@ -1397,22 +1432,12 @@ pub fn detect_mmds(lines: &[Line], bi_pivots: &[Pivot], hist: &[f64]) -> Vec<Mmd
                     bar: lines[v].wu,
                     kind: Mmd::Sell1,
                 });
+                one.push((v, true));
             }
         }
     }
     // ---- 二买/二卖：一买/一卖（向下/向上笔终点）后次级回调不破极值 ----
-    let one_bars: Vec<(usize, bool)> = out
-        .iter()
-        .filter_map(|m| match m.kind {
-            Mmd::Buy1 => Some((m.bar, false)),
-            Mmd::Sell1 => Some((m.bar, true)),
-            _ => None,
-        })
-        .collect();
-    for (bar, is_sell) in one_bars {
-        let Some(bi_idx) = lines.iter().position(|l| l.wu == bar) else {
-            continue;
-        };
+    for &(bi_idx, is_sell) in &one {
         if bi_idx + 2 < lines.len() {
             let d = &lines[bi_idx + 2];
             if !is_sell && !d.dir_up && d.low > lines[bi_idx].low {

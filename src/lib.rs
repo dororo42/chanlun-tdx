@@ -56,10 +56,17 @@ fn set(out: &mut [Vec<f32>], mark: usize, bar: usize, v: f32) {
     out[mark - 1][bar] = v;
 }
 
+/// 长度 `n` 的零行；申请失败走 panic（见 `chan::reserved`），不直接 abort 宿主进程
+fn zeroed_row(n: usize) -> Vec<f32> {
+    let mut v = chan::reserved(n);
+    v.resize(n, 0.0);
+    v
+}
+
 fn compute_all(bars: &[Bar]) -> Outputs {
     let n = bars.len();
     let mut o = Outputs {
-        data: vec![vec![0.0f32; n]; 20],
+        data: (0..20).map(|_| zeroed_row(n)).collect(),
     };
 
     // 1) K线合并 + 分型标记
@@ -163,7 +170,8 @@ fn compute_all(bars: &[Bar]) -> Outputs {
     }
 
     // 5) MACD + 买卖点
-    let closes: Vec<f64> = bars.iter().map(|b| b.close).collect();
+    let mut closes: Vec<f64> = chan::reserved(bars.len());
+    closes.extend(bars.iter().map(|b| b.close));
     let m = macd(&closes, 13, 31, 11);
     let mmds = detect_mmds(&lines, &pivots, &m.hist);
     for mm in &mmds {
@@ -198,14 +206,17 @@ const RANGE_ROWS: [usize; 4] = [
 /// 返回 (有效 K 线, 有效 K 线在原始序列中的下标)；没有剔除时下标为 None。
 fn sanitize(a: &[f32], b: &[f32], c: &[f32]) -> (Vec<Bar>, Option<Vec<usize>>) {
     let n = a.len();
-    let mut bars = Vec::with_capacity(n);
+    let mut bars = chan::reserved(n); // 容量 = n，之后的 push 不会再分配
     let mut idx: Option<Vec<usize>> = None;
     for i in 0..n {
         let (h, l, cl) = (a[i], b[i], c[i]);
         if !(h.is_finite() && l.is_finite() && cl.is_finite() && h > 0.0 && l > 0.0 && cl > 0.0) {
             // 首次遇到非法 bar：此前全部有效，补记下标
             if idx.is_none() {
-                idx = Some((0..bars.len()).collect());
+                // 容量 = n，之后的 push 不会再分配
+                let mut ix = chan::reserved::<usize>(n);
+                ix.extend(0..bars.len());
+                idx = Some(ix);
             }
             continue;
         }
@@ -240,7 +251,7 @@ fn compute_from_raw(a: &[f32], b: &[f32], c: &[f32]) -> Outputs {
 
 /// 把「仅含有效 bar」的一行散射回原始长度；`carry` 决定空洞处沿用前值还是置 0。
 fn scatter(row: &[f32], idx: &[usize], n: usize, carry: bool) -> Vec<f32> {
-    let mut full = vec![0.0f32; n];
+    let mut full = zeroed_row(n);
     let (mut t, mut last) = (0usize, 0.0f32);
     for (i, v) in full.iter_mut().enumerate() {
         if t < idx.len() && idx[t] == i {
@@ -1060,6 +1071,20 @@ mod tests {
         assert_eq!(cache.slots.len(), 1);
         assert!(cache.get(&a, &b, &c).is_none());
         assert_eq!(cache.get(&c, &b, &a).map(|e| e.outs.data[0][0]), Some(2.0));
+    }
+
+    /// 【回归】大块内存申请失败必须是能被 `catch_unwind` 接住的 panic（全零兜底），
+    /// 而不是 `Vec` 默认的分配失败 abort——后者会直接带走通达信进程。
+    #[test]
+    fn allocation_failure_is_a_catchable_panic() {
+        // usize::MAX 个元素布局溢出 → try_reserve 确定失败，不需要真的耗尽内存
+        assert!(std::panic::catch_unwind(|| chan::reserved::<u8>(usize::MAX)).is_err());
+        assert!(std::panic::catch_unwind(|| chan::zeroed(usize::MAX)).is_err());
+        // 正常扩容路径不受影响
+        let mut v: Vec<u8> = Vec::new();
+        chan::push_reserved(&mut v, 7);
+        chan::push_reserved(&mut v, 9);
+        assert_eq!(v, [7, 9]);
     }
 
     /// 【回归】非法 bar（NaN/Inf/0/负价）必须剔除，而不是置 0 参与计算。
