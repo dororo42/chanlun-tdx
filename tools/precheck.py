@@ -1,6 +1,6 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
-"""chanlun-tdx 提交前静态校验：Rust 括号平衡 / 公式结构 / mark 越界 / 忽略规则 / 凭证。"""
+"""chanlun-tdx 提交前静态校验：Rust 括号平衡 / 公式结构 / mark 越界 / 忽略规则 / 凭证 / Action 固定 SHA。"""
 import re
 import pathlib
 import sys
@@ -12,7 +12,30 @@ if hasattr(sys.stdout, "reconfigure"):
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 FAIL = []
 
-RUST_FILES = ["src/lib.rs", "src/chan.rs", "tests/parity.rs", "tests/perf.rs"]
+
+def git_ignored(rel: str) -> bool:
+    import subprocess
+    r = subprocess.run(["git", "check-ignore", "-q", rel], cwd=str(ROOT), capture_output=True)
+    return r.returncode == 0
+
+
+def rust_files() -> list:
+    """仓库里的全部 Rust 源文件（含尚未 `git add` 的新文件），跳过被 .gitignore 忽略的
+    调试文件（如 tests/dbg.rs）。硬编码清单会漏掉后来新增的测试文件。"""
+    import subprocess
+    files = sorted(
+        str(p.relative_to(ROOT)).replace("\\", "/")
+        for d in ("src", "tests", "benches")
+        for p in (ROOT / d).rglob("*.rs")
+    )
+    if not files:
+        return ["src/lib.rs", "src/chan.rs"]
+    if (ROOT / ".git").exists():
+        files = [f for f in files if not git_ignored(f)]
+    return files
+
+
+RUST_FILES = rust_files()
 
 
 def strip_rust(src: str) -> str:
@@ -166,9 +189,12 @@ def check_ignore():
     must_keep = [
         "src/lib.rs", "src/chan.rs", "README.md", "AGENTS.md",
         "Cargo.toml", "Cargo.lock", ".cargo/config.toml",
-        "tests/parity.rs", "tests/perf.rs",
+        "tests/parity.rs", "tests/perf.rs", "tests/oracle.rs",
+        "tests/common/mod.rs", "tests/common/oracle.rs",
+        "tests/fixtures/oracle_strokes.json",
         ".github/workflows/build.yml", ".github/workflows/cache-clean.yml",
         "tools/precheck.py", "tools/smoke_dll.py", "tools/gen_fixture.py",
+        "tools/gen_oracle_fixture.py",
         "formulas/缠论主图显示.txt", "formulas/缠论条件选股.txt",
         "formulas/缠论力度副图.txt",
     ]
@@ -231,7 +257,11 @@ def check_no_report_tracked():
     print("=== 6) 版本库内不得存在报告类文件 ===")
     import subprocess
 
-    r = subprocess.run(["git", "ls-files"], cwd=str(ROOT), capture_output=True, text=True)
+    # 已跟踪 + 尚未 add 的新文件（排除被忽略的）：凭证/报告检查要赶在 `git add` 之前生效
+    r = subprocess.run(
+        ["git", "ls-files", "--cached", "--others", "--exclude-standard"],
+        cwd=str(ROOT), capture_output=True, text=True,
+    )
     tracked = [l.strip() for l in r.stdout.splitlines() if l.strip()]
     bad = [
         f for f in tracked
@@ -239,13 +269,26 @@ def check_no_report_tracked():
     ]
     if bad:
         FAIL.append(f"版本库内仍有报告/规划文件: {bad}")
-    print(f"  跟踪文件总数={len(tracked)}, 疑似报告/规划文件={'无' if not bad else bad}")
+    print(f"  跟踪+待添加文件数={len(tracked)}, 疑似报告/规划文件={'无' if not bad else bad}")
     return tracked
+
+
+def check_formula_refs():
+    """公式文件会整段粘贴给通达信用户；`docs/`、`handoffs/` 等内部文档不入库，
+    注释里指向它们的引用对仓库读者是死链。"""
+    print("=== 9) 公式注释不得引用不入库的内部文档 ===")
+    pat = re.compile(r"docs/|handoffs/|REPORT\.md|PLAN\.md")
+    for f in sorted((ROOT / "formulas").glob("*.txt")):
+        t = f.read_text(encoding="utf-8")
+        hits = [i for i, l in enumerate(t.splitlines(), 1) if pat.search(l)]
+        if hits:
+            FAIL.append(f"{f.name} 注释引用内部文档: 行 {hits}")
+        print(f"  {f.name}: 内部文档引用={'无' if not hits else hits}")
 
 
 def check_no_secrets(tracked):
     """本项目用 PAT 推送 GitHub；凭证一旦进了提交，公开仓库 = 立刻泄露（删提交也来不及）。"""
-    print("=== 8) 凭证扫描（跟踪文件中不得出现 token / 私钥）===")
+    print("=== 8) 凭证扫描（跟踪/待添加文件中不得出现 token / 私钥）===")
     pat = re.compile(
         r"gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}"
         r"|AKIA[0-9A-Z]{16}|-----BEGIN [A-Z ]*PRIVATE KEY-----"
@@ -264,6 +307,26 @@ def check_no_secrets(tracked):
     print(f"  疑似凭证={'无' if not hits else hits}")
 
 
+def check_actions_pinned():
+    """标签/分支可以被上游重新指向：写 `uses: x/y@v4` 等于每次运行都执行上游「当天」的代码，
+    而工作流拿的是仓库的写权限（发布作业 contents: write）。固定到 commit SHA 后，换代码
+    只剩「改 SHA」这一种可见改动。"""
+    print("=== 10) GitHub Actions 必须固定到 commit SHA ===")
+    wf = sorted(p for ext in ("*.yml", "*.yaml") for p in (ROOT / ".github/workflows").glob(ext))
+    if not wf:
+        FAIL.append(".github/workflows 下没有工作流文件")
+    for f in wf:
+        uses = [
+            (i, m.group(1))
+            for i, l in enumerate(f.read_text(encoding="utf-8").splitlines(), 1)
+            if (m := re.match(r"\s*-?\s*uses:\s*(\S+)", l))
+        ]
+        bad = [f"L{i} {u}" for i, u in uses if not re.fullmatch(r"[\w.-]+/[\w.-]+@[0-9a-f]{40}", u)]
+        if bad:
+            FAIL.append(f"{f.name} 未固定 SHA: {bad}")
+        print(f"  {f.name}: uses {len(uses)} 处, 未固定={'无' if not bad else bad}")
+
+
 if __name__ == "__main__":
     check_rust_balance()
     check_formulas()
@@ -273,6 +336,8 @@ if __name__ == "__main__":
     tracked = check_no_report_tracked()
     check_not_usage()
     check_no_secrets(tracked)
+    check_formula_refs()
+    check_actions_pinned()
     print()
     if FAIL:
         print("结果: FAIL")

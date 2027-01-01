@@ -21,15 +21,24 @@ env:
   CARGO_TERM_COLOR: always
   PYTHONUTF8: "1"  # Windows runner stdout 默认 cp1252，中文输出需 UTF-8
 
+# 第三方 Action 一律固定到 commit SHA：标签可以被上游重新指向，SHA 不会变。行尾注释是
+# 解析当日的版本号；升级时 SHA 与注释一起改。核对方法：
+#   git ls-remote https://github.com/<owner>/<repo> "refs/tags/<tag>^{}"
+# 附注标签要带 ^{} 才剥到 commit；dtolnay 的 stable 是分支，把 refs/tags 换成 refs/heads。
+# dtolnay/rust-toolchain 固定 SHA 后不再按引用名选工具链，必须显式写 toolchain 输入。
 jobs:
   test:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
         with:
+          persist-credentials: false  # 后续步骤用不到仓库凭据，不在 .git/config 里留 token
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1  # stable 分支 2026-12-10
+        with:
+          toolchain: stable
           components: clippy, rustfmt
-      - uses: Swatinem/rust-cache@v2
+          targets: i686-pc-windows-msvc
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
         with:
           key: test
       - name: rustfmt
@@ -42,6 +51,12 @@ jobs:
         run: cargo test
       - name: test（release —— 与发布 DLL 同一 profile：LTO + overflow-checks）
         run: cargo test --release
+      # 发布物里有 x86 DLL，而 32 位是整数回绕、usize 截断、大数组寻址最容易出问题的地方。
+      # 用与 x86 发布物相同的「32 位 + release」组合把全量测试再跑一遍（rlib 层面；真 DLL
+      # 的加载验证仍然只对 x64 做——runner 的 Python 是 64 位）。不带性能护栏：CI 机器的
+      # 墙钟时间不稳定。
+      - name: test（release，32 位目标 —— x86 发布物同 profile）
+        run: cargo test --release --target i686-pc-windows-msvc
       - name: 性能护栏（release，10 万根K线）
         run: cargo test --release --test perf -- --ignored
 
@@ -59,24 +74,27 @@ jobs:
             tag: x86
             asset: chanlun_tdx_x86.dll
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
         with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1  # stable 分支 2026-12-10
+        with:
+          toolchain: stable
           targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
         with:
           key: ${{ matrix.target }}
       - run: cargo build --release --target ${{ matrix.target }}
       # cargo test 测的是 rlib；通达信加载的是 DLL。此前几次崩溃（结构体布局、缺运行库）
       # 只有加载真 DLL 才暴露——这里按通达信的方式把它加载起来跑一遍。
-      # runner 的 Python 是 64 位，32 位 DLL 加载不了，只读 PE（依赖 / 导出）。
+      # runner 的 Python 是 64 位，32 位 DLL 加载不了，只读 PE（位数 / 依赖 / 导出）。
       - name: 冒烟验证（加载 DLL → 读函数表 → 逐路调用 → 依赖检查）
-        run: python tools/smoke_dll.py target/${{ matrix.target }}/release/chanlun_tdx.dll ${{ matrix.target == 'i686-pc-windows-msvc' && '--pe-only' || '' }}
+        run: python tools/smoke_dll.py target/${{ matrix.target }}/release/chanlun_tdx.dll ${{ matrix.target == 'i686-pc-windows-msvc' && '--pe-only --arch x86' || '--arch x64' }}
       - name: Stage DLL（按位数命名）
         shell: pwsh
         run: Copy-Item "target/${{ matrix.target }}/release/chanlun_tdx.dll" "${{ matrix.asset }}"
       - name: Upload DLL
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
         with:
           name: chanlun_tdx_${{ matrix.tag }}
           path: ${{ matrix.asset }}
@@ -91,11 +109,11 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
         with:
           path: dist
           pattern: chanlun_tdx_*
-      - uses: softprops/action-gh-release@v1
+      - uses: softprops/action-gh-release@de2c0eb89ae2a093876385947365aca7b0e5f844  # v1 标签（即 v0.1.15）
         with:
           files: dist/*/chanlun_tdx_*.dll
           generate_release_notes: true
