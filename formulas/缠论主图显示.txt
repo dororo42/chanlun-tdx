@@ -5,7 +5,7 @@
 { 类型  : 技术指标公式 → 主图叠加                                           }
 { 前置  : 需 v2.0 以上的 DLL。mark 19/20 为 v2.0 新增：用旧 DLL 只会得到 0， }
 {         中枢仍能画上下沿轨线，只是没有起止竖框。                            }
-{ 口径  : 分型/笔/线段/中枢/买卖点来自 DLL（chan.py 移植，见 docs/semantics.md）}
+{ 口径  : 分型/笔/线段/中枢/买卖点来自 DLL（chan.py 移植，函数表见 README）      }
 {         笔与段的力度背驰为公式侧计算，口径参考 chan2zen/rust-chan。          }
 { 相对 v1 的改进                                                            }
 {   1. 中枢不再用「宽度8实心灰柱」填满区间（v1 会糊住K线），改为            }
@@ -15,6 +15,8 @@
 {   3. 补上首笔：v1 的 DLL 丢了首笔文端，第一笔根本画不出来；                   }
 {   4. 新增笔/段力度背驰图标（v1 只有盘整背驰一个标记）；                      }
 {   5. 已避开 BACKSET 未来函数 —— 中枢区间由 DLL 的 mark 19/20 直接给出。      }
+{   6. 中枢轨线只在区间内画（X>0 才输出，否则 DRAWNULL）：无中枢的K线上 DLL     }
+{      输出 0，不过滤会画出一条通向 0 轴的线，主图纵轴被撑开后K线被压成一条带。 }
 {==========================================================================}
 
 {---------------- 显示开关：0 = 关闭, 1 = 开启 ----------------}
@@ -86,8 +88,8 @@ DRAWLINE(SHOW_BI=1 AND BI=-1,BIP,SHOW_BI=1 AND BI=1,BIP,0),DOTLINE,COLORRED;
 DRAWLINE(SHOW_BI=1 AND BI=1,BIP,SHOW_BI=1 AND BI=-1,BIP,0),DOTLINE,COLORGREEN;
 
 {================ 6. 笔中枢：上下沿轨线 + 起止竖框 + 中轴 ================}
-NOTEXT_BZG:IF(SHOW_BZS=1,BZG,DRAWNULL),COLORBROWN;
-NOTEXT_BZD:IF(SHOW_BZS=1,BZD,DRAWNULL),COLORBROWN;
+NOTEXT_BZG:IF(SHOW_BZS=1 AND BZG>0,BZG,DRAWNULL),COLORBROWN;
+NOTEXT_BZD:IF(SHOW_BZS=1 AND BZD>0,BZD,DRAWNULL),COLORBROWN;
 STICKLINE(SHOW_BZS=1 AND BZSE<>0,BZD,BZG,0,0),COLORBROWN;
 NOTEXT_BZZ:IF(SHOW_BZS=1 AND BZG>0,(BZG+BZD)/2,DRAWNULL),COLOR404040,DOTLINE;
 { 若想改回「整段浅色填充」，把上面 STICKLINE 那行注释掉、改用下面这行：}
@@ -96,8 +98,8 @@ NOTEXT_BZZ:IF(SHOW_BZS=1 AND BZG>0,(BZG+BZD)/2,DRAWNULL),COLOR404040,DOTLINE;
 {================ 7. 线段与线段中枢 ================}
 DRAWLINE(SHOW_XD=1 AND XDM=-1,XDP,SHOW_XD=1 AND XDM=1,XDP,0),LINETHICK2,COLORFF8000;
 DRAWLINE(SHOW_XD=1 AND XDM=1,XDP,SHOW_XD=1 AND XDM=-1,XDP,0),LINETHICK2,COLORLIBLUE;
-NOTEXT_XZG:IF(SHOW_XZS=1,XZG,DRAWNULL),COLORFF8000;
-NOTEXT_XZD:IF(SHOW_XZS=1,XZD,DRAWNULL),COLORFF8000;
+NOTEXT_XZG:IF(SHOW_XZS=1 AND XZG>0,XZG,DRAWNULL),COLORFF8000;
+NOTEXT_XZD:IF(SHOW_XZS=1 AND XZD>0,XZD,DRAWNULL),COLORFF8000;
 STICKLINE(SHOW_XZS=1 AND XZSE<>0,XZD,XZG,0,0),COLORFF8000;
 
 {================ 8. 买卖点（分类错位，避免堆叠） ================}
