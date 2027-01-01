@@ -134,22 +134,10 @@ pub fn merge_and_mark(bars: &[Bar]) -> Vec<ChanK> {
         let last = ks.len() - 1;
         let r = rel(ks[last].high, ks[last].low, b.high, b.low);
         if r.is_contain() {
-            // 合并方向：前前缠K vs 当前缠K（L3417）
-            let take_min = ks.len() >= 2
-                && rel(
-                    ks[last - 1].high,
-                    ks[last - 1].low,
-                    ks[last].high,
-                    ks[last].low,
-                )
-                .is_down();
-            if take_min {
-                ks[last].high = ks[last].high.min(b.high);
-                ks[last].low = ks[last].low.min(b.low);
-            } else {
-                ks[last].high = ks[last].high.max(b.high);
-                ks[last].low = ks[last].low.max(b.low);
-            }
+            let prev = (ks.len() >= 2).then(|| (ks[last - 1].high, ks[last - 1].low));
+            let mut cur = ks[last];
+            merge_contain(&mut cur, prev, b);
+            ks[last] = cur;
             // 原始结束序号总是更新；标的K线仅非"顺"时更新（L3420-3425）
             ks[last].raw_end = i;
             if r != Rel::Shun {
@@ -243,129 +231,448 @@ pub fn collect_fractals(ks: &[ChanK]) -> Vec<Fx> {
     out
 }
 
-/// [a,b] 缠K区间内实际最高(top)/最低(bottom) 的缠K序号；
-/// tie_latest=false 同值取最早（chan.py `_实际高点/_实际低点` 取舍=False）
-fn extreme_k(ks: &[ChanK], a: usize, b: usize, top: bool, tie_latest: bool) -> usize {
-    let mut best = a;
-    for i in a..=b {
-        let (vi, vb) = if top {
-            (ks[i].high, ks[best].high)
+/// 包含关系合并（chan.py L3417-3433）：合并方向由「前前缠K vs 当前缠K」决定，
+/// 向下取小、其余取大；`prev` 为前前缠K的高低（当前缠K是首根时为 None，取大）。
+/// `merge_and_mark` 与 `stroke_events` 共用这一份，保证流式回放的末根轨迹与批处理终态一致。
+#[inline]
+fn merge_contain(cur: &mut ChanK, prev: Option<(f64, f64)>, b: &Bar) {
+    let take_min = match prev {
+        Some((ph, pl)) => rel(ph, pl, cur.high, cur.low).is_down(),
+        None => false,
+    };
+    if take_min {
+        cur.high = cur.high.min(b.high);
+        cur.low = cur.low.min(b.low);
+    } else {
+        cur.high = cur.high.max(b.high);
+        cur.low = cur.low.max(b.low);
+    }
+}
+
+/// 分析用分型对象（chan.py `分型`）。`分型模式=True`：结构/特征值/时间戳都是**构造时**的缓存值，
+/// 之后缠K继续合并也不会回头改它。于是右端临时分型可能带着「过期」的时间戳（末根吞并新K后
+/// 缠K `时间戳` 前移，而序列里旧分型缓存的还是老值），`笔.分析` 里「时间戳相等」与
+/// 「是同一根缠K」并不等价，必须分开建模。
+#[derive(Clone, Copy)]
+struct AFx {
+    /// 缠K序号（chan.py `中.序号`）
+    k: usize,
+    /// 顶=True / 底=False（chan.py `结构`）
+    top: bool,
+    /// 分型特征值（顶=高，底=低）
+    feat: f64,
+    /// 构造时 `中.时间戳` 对应的原始K序号（缠K `时间戳` 与 `标的K线` 同步前移，即终态 `mark_bar`）
+    ts: usize,
+    /// 对象身份（chan.py 用 `is` 判断「临时分型是否被加成序列末元素」）
+    id: u64,
+}
+
+/// 事件时刻的缠K视图——chan.py 流式分析「此刻」看到的样子：
+/// 下标 ≤ `l-2` 的缠K已是终态；`l-1` 带着「中」的分型标记、`l` 带着右端临时标记；
+/// 末根 `l` 的高低/时间戳取**实时值**（它还在吞并后续原始K，终态要到之后才定）。
+struct Live<'a> {
+    ks: &'a [ChanK],
+    /// 末根缠K下标
+    l: usize,
+    /// 末根实时高/低/时间戳
+    h: f64,
+    lo: f64,
+    ts: usize,
+    /// `l-1` 上最近一次写入的分型标记（chan.py `中.分型` / `中.分型特征值`）
+    mid: Option<(Kind, f64)>,
+    /// `l` 上最近一次写入的临时标记（chan.py `右.分型` / `右.分型特征值`）
+    tmp: Option<(Kind, f64)>,
+    /// 分型对象计数（chan.py 每次 `从缠K序列中获取分型` 都新建对象）
+    seq: std::cell::Cell<u64>,
+}
+
+impl Live<'_> {
+    /// 缠K此刻的高低价（chan.py 分型持有缠K对象引用，读的是当时的值）
+    #[inline]
+    fn hl(&self, k: usize) -> (f64, f64) {
+        if k == self.l {
+            (self.h, self.lo)
         } else {
-            (ks[i].low, ks[best].low)
-        };
-        let better = if top { vi > vb } else { vi < vb };
-        if better || (equal_f(vi, vb) && tie_latest) {
-            best = i;
+            (self.ks[k].high, self.ks[k].low)
         }
     }
-    best
-}
 
-fn equal_f(a: f64, b: f64) -> bool {
-    a == b
-}
-
-/// 笔端点划分（chan.py L4772 `笔.分析` 批处理等价；默认配置：
-/// 笔内元素数量=5、笔弱化=False、笔次级成笔=False、笔内相同终点取舍=False）
-///
-/// 前置条件：`fxs` 按缠K序号 `k` **严格升序**（`collect_fractals` 的输出恒满足）。
-pub fn build_strokes(ks: &[ChanK], fxs: &[Fx]) -> Vec<Fx> {
-    if fxs.is_empty() {
-        return vec![];
-    }
-    const MIN_K: usize = 5;
-    let mut eps: Vec<Fx> = Vec::new();
-    // 分型定位走二分。旧实现用 `iter().position` 从头线性扫描，整体 O(F²)：
-    // 10 万根K线（约 2.7 万分型）单次 600ms+、20 万根 2s+，分钟级图表每次行情刷新都卡顿；
-    // 改二分后分别是 7.5ms / 13ms（tests/perf.rs 护栏）。
-    let pos = |k: usize| fxs.binary_search_by_key(&k, |x| x.k).ok();
-    // 「跳到右分型」的落点 = 首个 k >= 目标 的下标；没有则 fxs.len()（循环结束）
-    let jump = |k: usize| fxs.partition_point(|x| x.k < k);
-    let mut guard = 0usize; // 防御性迭代上限
-    let mut i = 0usize;
-    while i < fxs.len() {
-        guard += 1;
-        if guard > 2_000_000 {
-            break; // 迭代超限 → 安全退出（不 panic）
+    /// 缠K此刻的时间戳
+    #[inline]
+    fn ts_of(&self, k: usize) -> usize {
+        if k == self.l {
+            self.ts
+        } else {
+            self.ks[k].mark_bar
         }
-        let f = fxs[i];
-        match eps.last().copied() {
-            None => {
-                eps.push(f);
-                i += 1;
+    }
+
+    /// [a,b] 缠K区间内实际最高(top)/最低(bottom) 的缠K序号（chan.py `_实际高点/_实际低点`）。
+    /// py 是「按高/低筛出并列者，再按时间戳升序取首个」（`笔内相同终点取舍=False`）；
+    /// 缠K时间戳随下标单调，等价于同值取最早下标。
+    fn extreme(&self, a: usize, b: usize, top: bool) -> usize {
+        debug_assert!(a <= b);
+        let mut best = a;
+        for i in a + 1..=b {
+            let (ih, il) = self.hl(i);
+            let (bh, bl) = self.hl(best);
+            if top {
+                if ih > bh {
+                    best = i;
+                }
+            } else if il < bl {
+                best = i;
             }
-            Some(l) if l.top != f.top => {
-                // 不变量保证 f.k > l.k；saturating 让 release（已开 overflow-checks）
-                // 与 debug 在意外违反时行为一致：跨度退化为 1 → 走「不成笔」分支
-                let span = f.k.saturating_sub(l.k) + 1;
-                let mut handled = false;
-                if span >= MIN_K {
-                    // 起点修正（L4826-4839 文官）：同型实际极值不是 l 时，
-                    // 更极值 → 弹出并从"武将"起重放；同值 → 忽略（与流式一致），随后做终点校验
-                    let start_ext = extreme_k(ks, l.k, f.k, l.top, false);
-                    if start_ext != l.k {
-                        if let Some(si) = pos(start_ext) {
-                            let se = fxs[si];
-                            let more = if l.top {
-                                se.feat > l.feat
-                            } else {
-                                se.feat < l.feat
-                            };
-                            if more {
-                                eps.pop();
-                                let wj = extreme_k(ks, l.k, start_ext, !l.top, false);
-                                i = jump(wj);
+        }
+        best
+    }
+
+    /// 该缠K此刻的分型标记 (是否顶, 特征值)（chan.py `中.分型` / `中.分型特征值`）；
+    /// 上/下/未标记 → None，对应 `笔.分析` 入口的「结构不在 (顶, 底) 直接返回」。
+    fn mark(&self, k: usize) -> Option<(bool, f64)> {
+        let m = if k + 2 <= self.l {
+            // 已成终态的缠K：标记不会再变
+            self.ks[k].kind.map(|kd| (kd, self.ks[k].feat))
+        } else if k + 1 == self.l {
+            self.mid
+        } else if k == self.l {
+            self.tmp
+        } else {
+            None
+        };
+        m.filter(|(kd, _)| matches!(kd, Kind::Top | Kind::Bottom))
+            .map(|(kd, feat)| (kd == Kind::Top, feat))
+    }
+
+    /// 新建分型对象（chan.py `分型.__init__`：缓存此刻的结构/特征值/时间戳）
+    fn new_fx(&self, k: usize, top: bool, feat: f64) -> AFx {
+        let id = self.seq.get();
+        self.seq.set(id + 1);
+        AFx {
+            k,
+            top,
+            feat,
+            ts: self.ts_of(k),
+            id,
+        }
+    }
+
+    /// chan.py `分型.从缠K序列中获取分型(序列, k)`：以缠K k 为「中」新建分型；
+    /// 不带顶/底标记 → None。
+    fn fx_at(&self, k: usize) -> Option<AFx> {
+        let (top, feat) = self.mark(k)?;
+        Some(self.new_fx(k, top, feat))
+    }
+}
+
+/// 显式栈任务：替代 chan.py 的递归调用（原生深递归会打爆通达信调用线程的栈）。
+enum Task {
+    /// `笔.分析(分型)`；第二项 = 该分型此刻是否有右缠K（chan.py `分型.右`，false 表示右端形成中）
+    Analyze(AFx, bool),
+    /// 同型替换路径里 `分析(临时分型@武将)` 返回之后：若它成了序列末元素，则从武将起重放
+    AfterTemp { tmp: AFx, wj: usize },
+    /// 「修复错过的笔」：从 `next` 根缠K起，把带分型标记、且时间戳晚于序列末元素的K依次分析
+    Replay { next: usize },
+}
+
+/// 复现 chan.py 的事件流：`观察者.__处理数据` 每投喂一根原始K，`缠论K线.分析` 就用末三根缠K
+/// `_构造分型` 判定一次并调用 `笔.分析`：
+///   · 中（倒数第二根）被判为顶/底 → 事件是该确认分型（右 = 末根）；
+///   · 判为上/下 → 事件位移到右，即末根上的**临时分型**（右=None）；
+///   · 其余 → 无事件。
+/// 末根每吞并一根原始K都会重新判定：同一分型会被反复投喂（弹出后按新值重新校验），
+/// 临时分型取当时的实时高低。
+fn stroke_events(bars: &[Bar], ks: &[ChanK], mut sink: impl FnMut(AFx, bool, &Live<'_>)) {
+    let mut j = 0usize; // 末根缠K下标
+                        // 末根实时状态（chan.py 末根缠K对象：高低/时间戳随吞并在原地变化）
+    let mut cur = ChanK {
+        raw_start: 0,
+        raw_end: 0,
+        mark_bar: 0,
+        high: f64::NAN,
+        low: f64::NAN,
+        kind: None,
+        feat: 0.0,
+    };
+    let same = |a: f64, b: f64| (a.is_nan() && b.is_nan()) || a == b;
+    for (t, b) in bars.iter().enumerate() {
+        let r = rel(cur.high, cur.low, b.high, b.low);
+        if t == 0 {
+            cur = ChanK {
+                raw_start: 0,
+                raw_end: 0,
+                mark_bar: 0,
+                high: b.high,
+                low: b.low,
+                kind: None,
+                feat: 0.0,
+            };
+            continue;
+        }
+        if r.is_contain() {
+            let prev = (j >= 1).then(|| (ks[j - 1].high, ks[j - 1].low));
+            merge_contain(&mut cur, prev, b);
+            // 与 merge_and_mark 一致：原始结束序号总是更新，标的K线/时间戳仅非「顺」合并时前移
+            cur.raw_end = t;
+            if r != Rel::Shun {
+                cur.mark_bar = t;
+            }
+        } else {
+            // 上一根末根从此定型：回放的实时值必须与批处理终态一致
+            debug_assert!(
+                j < ks.len()
+                    && same(cur.high, ks[j].high)
+                    && same(cur.low, ks[j].low)
+                    && cur.mark_bar == ks[j].mark_bar
+                    && cur.raw_end == ks[j].raw_end
+            );
+            j += 1;
+            cur = ChanK {
+                raw_start: t,
+                raw_end: t,
+                mark_bar: t,
+                high: b.high,
+                low: b.low,
+                kind: None,
+                feat: 0.0,
+            };
+        }
+        if j < 2 || j >= ks.len() {
+            continue;
+        }
+        // chan.py `_构造分型`：无条件写回「中」的标记，并给「右」一个临时标记。
+        // 事件只在本次判定产出顶/底/上/下时发生，所以两个标记都只需保留本根K线上的值。
+        let mut mid: Option<(Kind, f64)> = None;
+        let mut tmp: Option<(Kind, f64)> = None;
+        if let Some(k) = triple_kind(&ks[j - 2], &ks[j - 1], &cur) {
+            mid = Some(match k {
+                Kind::Top | Kind::Up => (k, ks[j - 1].high),
+                Kind::Bottom | Kind::Down => (k, ks[j - 1].low),
+            });
+            tmp = Some(match k {
+                Kind::Bottom | Kind::Up => (Kind::Top, cur.high),
+                Kind::Top | Kind::Down => (Kind::Bottom, cur.low),
+            });
+        }
+        let live = Live {
+            ks,
+            l: j,
+            h: cur.high,
+            lo: cur.low,
+            ts: cur.mark_bar,
+            mid,
+            tmp,
+            seq: std::cell::Cell::new(0),
+        };
+        let ev = match mid {
+            Some((Kind::Top, feat)) => Some((live.new_fx(j - 1, true, feat), true)),
+            Some((Kind::Bottom, feat)) => Some((live.new_fx(j - 1, false, feat), true)),
+            Some((Kind::Up, _)) | Some((Kind::Down, _)) => {
+                // 上/下：返回位移分型 分型(中=右, 右=None)
+                tmp.map(|(kd, feat)| (live.new_fx(j, kd == Kind::Top, feat), false))
+            }
+            None => None,
+        };
+        if let Some((f, has_right)) = ev {
+            sink(f, has_right, &live);
+        }
+    }
+}
+
+/// 每根K线允许的分析任务数上限。实测合成行情每根K线约 2.1 个分析任务
+///（10 万根 ≈ 21 万个，tests/perf.rs 以 8 个/根 设护栏），256 留了两个数量级余量。
+const TASKS_PER_BAR: usize = 256;
+
+/// 笔端点划分：chan.py `笔.分析` 的逐行直译（移植时 L4772；上游 2026-12 版 L5071）。
+/// 默认配置：笔内元素数量=5、笔弱化=False、笔次级成笔=False、笔内相同终点取舍=False、
+/// 笔内起始分型包含整笔=False、笔内原始K线包含整笔=False。
+///
+/// 返回完整笔端点序列（chan.py `分型序列`），相邻两点即一笔。
+///
+/// ## 为什么是「事件流 + 显式栈」而不是「终态分型各过一遍」
+///
+/// chan.py 是流式的：右端临时分型会作为事件进分析（可能弹掉上一端点），同一根K被反复投喂时
+/// 先弹出再按新值重新校验（右=None 的形成中分型不进空序列）。按终态分型做单遍扫描只能近似
+/// 这套递归。旧的回放式近似在 parity 夹具（600~800 根）上全对，在 2 万根随机序列上却与
+/// chan.py 笔端点 **0/15 一致**；差异与长度无关（oracle 夹具 35 例中 18 例不同，300 根的
+/// 随机序列也有约四成不同）。其中「跳右」写成 `jump(f.k+2)`，会永久跳过 `f.k+1` 上的分型，
+/// 一旦它是区间真实极值，后续同侧分型的终点校验全部失败，陷入二次方级活锁：实测 2 万根
+/// 要迭代 4994 万次，约 0.4% 的随机序列会撞迭代上限，`break` 返回被截断的笔序列
+///（175 笔，chan.py 为 454 笔）。回归用例见 tests/oracle.rs。
+pub fn build_strokes(bars: &[Bar], ks: &[ChanK]) -> Vec<Fx> {
+    // 任务数上限与输入规模成正比。超限意味着数据走进了 chan.py 自身也会 RecursionError 的
+    // 病态路径：panic 交给 run_calc 的 catch_unwind 接住输出全零（fail-safe），而不是像旧实现
+    // 那样 `break` 返回被截断的笔序列（下游中枢/买卖点全是「看起来正常」的错值）。
+    let cap = bars
+        .len()
+        .saturating_mul(TASKS_PER_BAR)
+        .saturating_add(1_000);
+    build_strokes_with_limit(bars, ks, cap).unwrap_or_else(|| {
+        panic!(
+            "build_strokes: 分析任务数超过上限 {cap}（{} 根K线，{} 根缠K）",
+            bars.len(),
+            ks.len()
+        )
+    })
+}
+
+/// [`build_strokes`] 的可限额版本：分析任务数超过 `max_tasks` 返回 `None`（供测试验证护栏）。
+pub fn build_strokes_with_limit(bars: &[Bar], ks: &[ChanK], max_tasks: usize) -> Option<Vec<Fx>> {
+    /// 成笔最低缠K数（chan.py `笔内元素数量`；笔弱化=False 时 `_获取缠K数量` 即区间缠K数）
+    const MIN_K: usize = 5;
+    let mut eps: Vec<AFx> = Vec::new(); // chan.py `分型序列`
+    let mut stack: Vec<Task> = Vec::new();
+    let mut tasks = 0usize;
+    let mut over = false;
+    stroke_events(bars, ks, |f, has_right, live| {
+        if over {
+            return;
+        }
+        stack.push(Task::Analyze(f, has_right));
+        while let Some(task) = stack.pop() {
+            tasks += 1;
+            if tasks > max_tasks {
+                over = true;
+                break;
+            }
+            match task {
+                // ---- 笔.分析(当前分型)：入口已保证结构为顶/底 ----
+                Task::Analyze(f, has_right) => {
+                    if eps.is_empty() {
+                        // A14：形成中分型（右=None）不进空序列
+                        if has_right {
+                            eps.push(f);
+                        }
+                        continue;
+                    }
+                    let mut l = eps[eps.len() - 1];
+                    if l.ts == f.ts {
+                        // 末元素与当前分型时间戳相同（同一根缠K被再次投喂）：弹出；
+                        // 序列已空则同上，否则用弹出后的新末元素继续处理当前分型
+                        eps.pop(); // _弹出旧笔
+                        if eps.is_empty() {
+                            if has_right {
+                                eps.push(f); // 分型.向序列中添加
+                            }
+                            continue;
+                        }
+                        l = eps[eps.len() - 1];
+                    }
+                    if l.ts > f.ts && l.k > f.k + 1 {
+                        continue; // 时序错误：丢弃（只会来自重放）
+                    }
+                    // 基础序列 = 截取(末元素.中, 当前分型.中)；当前分型在末元素之前时截取为空
+                    let span = if f.k >= l.k { f.k - l.k + 1 } else { 0 };
+                    if l.top != f.top {
+                        // ---- 异型 ----
+                        if span >= MIN_K {
+                            // 起点校验（文官）：区间内同型实际极值不是起点 → 先分析它，再重试当前分型
+                            let wen = live.extreme(l.k, f.k, l.top);
+                            if wen != l.k {
+                                match live.fx_at(wen) {
+                                    Some(tmp) => {
+                                        stack.push(Task::Analyze(f, has_right));
+                                        stack.push(Task::Analyze(tmp, wen < live.l));
+                                    }
+                                    // py 此处是 assert（极值K必然带同型标记）；防御性退化为只重试当前分型
+                                    None => stack.push(Task::Analyze(f, has_right)),
+                                }
                                 continue;
                             }
+                            // 终点校验（武将）：当前分型须为区间实际反极值（同值取最早），且方向匹配
+                            let wj = live.extreme(l.k, f.k, f.top);
+                            let (lh, ll) = live.hl(l.k);
+                            let (fh, fl) = live.hl(f.k);
+                            let rr = rel(lh, ll, fh, fl);
+                            let dir_ok = if f.top { rr.is_up() } else { rr.is_down() };
+                            if dir_ok && wj == f.k {
+                                eps.push(f); // _添加新笔
+                            }
+                            // 否则丢弃当前分型（笔次级成笔=False，无后续动作）
+                        } else if has_right {
+                            // 跨度不足（含基础序列为空）→「跳右」：以 当前分型.右（缠K f.k+1）
+                            // 为中心的分型递归一次
+                            if let Some(t) = live.fx_at(f.k + 1) {
+                                stack.push(Task::Analyze(t, f.k + 1 < live.l));
+                            }
                         }
-                    }
-                    // 终点校验（L4841-4848 武将）：当前分型须为区间实际反极值（同值取最早）
-                    let end_ext = extreme_k(ks, l.k, f.k, f.top, false);
-                    let dir_ok = {
-                        let rr = rel(ks[l.k].high, ks[l.k].low, ks[f.k].high, ks[f.k].low);
-                        if f.top {
-                            rr.is_up()
-                        } else {
-                            rr.is_down()
-                        }
-                    };
-                    if end_ext == f.k && dir_ok {
-                        eps.push(f);
-                        handled = true;
-                    }
-                }
-                if !handled {
-                    // 不成笔：丢弃当前分型，跳到其"右"分型（L4859-4862 跳右递归的批处理等价）
-                    let wj = f.k + 2; // 右 = 中.序号+1 的缠K 再 +1（右分型的中）
-                    i = jump(wj);
-                    continue;
-                }
-                i += 1;
-            }
-            Some(l) => {
-                // 同型（L4864-4888）：更极值 → 弹出，从区间反极值（武将）起重放；否则忽略
-                let more = if l.top {
-                    f.feat > l.feat
-                } else {
-                    f.feat < l.feat
-                };
-                if more {
-                    eps.pop();
-                    if eps.is_empty() {
-                        // 序列已空：直接添加当前分型（L4889-4890）
-                        eps.push(f);
-                        i += 1;
                     } else {
-                        let wj = extreme_k(ks, l.k, f.k, !l.top, false);
-                        i = jump(wj);
+                        // ---- 同型 ----
+                        let more = if l.top {
+                            l.feat < f.feat
+                        } else {
+                            l.feat > f.feat
+                        };
+                        if more {
+                            // 更极值 → 弹出，再分析区间反极值（武将）上的临时分型
+                            eps.pop(); // _弹出旧笔
+                                       // 截取为空时 py 在 `_实际高点/_实际低点` 上 IndexError；
+                                       // 正常数据不可达，按无临时分型处理
+                            let temp = (l.k <= f.k).then(|| {
+                                let wj = live.extreme(l.k, f.k, !l.top);
+                                live.fx_at(wj).map(|tmp| (tmp, wj))
+                            });
+                            if eps.is_empty() {
+                                eps.push(f); // 分型.向序列中添加（不看右端）
+                            } else {
+                                match temp.flatten() {
+                                    Some((tmp, wj)) => {
+                                        stack.push(Task::Analyze(f, has_right));
+                                        stack.push(Task::AfterTemp { tmp, wj });
+                                        stack.push(Task::Analyze(tmp, wj < live.l));
+                                    }
+                                    // 武将不带顶/底标记 → 分析立即返回，不算「加成末元素」，无重放
+                                    None => stack.push(Task::Analyze(f, has_right)),
+                                }
+                            }
+                        }
+                        // 不更极值 → 忽略
                     }
-                } else {
-                    i += 1;
+                }
+                // 分析(临时分型@武将) 返回：仅当它被加成序列末元素才重放（chan.py `is` 同一对象）
+                Task::AfterTemp { tmp, wj } => {
+                    if eps.last().map(|e| e.id) == Some(tmp.id) {
+                        stack.push(Task::Replay { next: wj });
+                    }
+                }
+                Task::Replay { next } => {
+                    let mut ck = next;
+                    // chan.py 遍历到「此刻」缠K序列的末尾；超出末根缠K的K还不存在，
+                    // 必须按 live.l 截断——按终态 ks.len() 扫会退化成每根K线 O(n) 的空转
+                    while ck <= live.l {
+                        if live.mark(ck).is_some() {
+                            match eps.last() {
+                                // py 在序列已空时取 分型序列[-1] 会 IndexError；正常数据不可达，防御性终止重放
+                                None => break,
+                                Some(e) if e.ts < live.ts_of(ck) => {
+                                    if let Some(t) = live.fx_at(ck) {
+                                        stack.push(Task::Replay { next: ck + 1 });
+                                        stack.push(Task::Analyze(t, ck < live.l));
+                                    }
+                                    break;
+                                }
+                                Some(_) => {}
+                            }
+                        }
+                        ck += 1;
+                    }
                 }
             }
         }
+    });
+    if over {
+        None
+    } else {
+        Some(
+            eps.into_iter()
+                .map(|e| Fx {
+                    k: e.k,
+                    top: e.top,
+                    feat: e.feat,
+                })
+                .collect(),
+        )
     }
-    eps
 }
 
 /// 虚线（笔/线段共用；chan.py L3770 `虚线`）

@@ -84,8 +84,7 @@ fn compute_all(bars: &[Bar]) -> Outputs {
     // `build_strokes` 返回的是完整笔端点序列，相邻两点即构成一笔
     // （tests/parity.rs 用同一 windows(2) 构造笔序列并与 chan.py 逐笔对齐可证），
     // 旧实现只写了武端并 `let _ = a;` 丢弃文端 → 首笔起点缺失、主图第一笔画不出来。
-    let fxs = collect_fractals(&ks);
-    let eps = build_strokes(&ks, &fxs);
+    let eps = build_strokes(bars, &ks);
     for w in eps.windows(2) {
         let (a, b) = (w[0], w[1]);
         for e in [a, b] {
@@ -998,8 +997,7 @@ mod tests {
     fn bi_marks_include_first_endpoint() {
         let bars = synth_bars(600);
         let ks = merge_and_mark(&bars);
-        let fxs = collect_fractals(&ks);
-        let eps = build_strokes(&ks, &fxs);
+        let eps = build_strokes(&bars, &ks);
         assert!(eps.len() >= 6, "合成数据未产出足够笔端点: {}", eps.len());
 
         let outs = compute_all(&bars);
@@ -1026,8 +1024,7 @@ mod tests {
         let bars = synth_bars(700);
         let outs = compute_all(&bars);
         let ks = merge_and_mark(&bars);
-        let fxs = collect_fractals(&ks);
-        let eps = build_strokes(&ks, &fxs);
+        let eps = build_strokes(&bars, &ks);
         let lines = strokes_to_lines(&ks, &eps);
         let pivots = build_pivots(&lines);
 

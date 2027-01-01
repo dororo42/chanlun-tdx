@@ -53,28 +53,35 @@ fn fastest<T>(runs: usize, mut f: impl FnMut() -> T) -> Duration {
     best
 }
 
-/// `build_strokes` 10 万根（约 2.8 万分型）必须保持近线性。
-/// 本机 release 实测约 7ms；平方扫描版约 645ms。
+/// `build_strokes`（chan.py 流式 `笔.分析` 的事件回放）10 万根必须保持近线性。
+/// 本机 release 实测约 30ms（分析任务约 2.1 个/根）；回放「修复错过的笔」时若扫到终态
+/// 序列末尾而不是此刻的末根缠K，会退化成每根K线 O(n) 的空转，实测 600ms+。
 #[test]
 #[ignore]
 fn build_strokes_stays_near_linear_at_100k() {
     let bars = synth(100_000);
     let ks = merge_and_mark(&bars);
-    let fxs = collect_fractals(&ks);
     assert!(
-        fxs.len() > 20_000,
-        "样本分型数不足，护栏失去意义: {}",
-        fxs.len()
+        ks.len() > 50_000,
+        "样本缠K数不足，护栏失去意义: {}",
+        ks.len()
     );
-    let d = fastest(5, || build_strokes(&ks, &fxs));
+    let d = fastest(5, || build_strokes(&bars, &ks));
+    eprintln!("build_strokes 10 万根: {d:?}");
     assert!(
         d < Duration::from_millis(300),
-        "build_strokes 处理 10 万根耗时 {d:?}（上限 300ms）——疑似回到平方复杂度的线性扫描"
+        "build_strokes 处理 10 万根耗时 {d:?}（上限 300ms）——疑似回到平方复杂度的扫描"
+    );
+    // 分析任务数护栏：实测约 2.1 个/根，8/根 仍远低于 build_strokes 的上限（256/根）。
+    // 超过 8/根 说明回放走进了对 chan.py 自身也会 RecursionError 的病态路径。
+    assert!(
+        build_strokes_with_limit(&bars, &ks, bars.len() * 8).is_some(),
+        "build_strokes 10 万根的分析任务数超过 8 个/根"
     );
 }
 
 /// 经 FFI 入口的整条管线（与通达信调用方式一致）：10 万根下一次重算。
-/// 本机 release 实测约 42ms（含入口清洗、20 路输出分配、哈希）。
+/// 本机 release 实测约 80ms（含入口清洗、20 路输出分配、笔的事件回放）。
 #[test]
 #[ignore]
 fn ffi_full_recompute_at_100k_under_budget() {
@@ -101,6 +108,7 @@ fn ffi_full_recompute_at_100k_under_budget() {
         misses.push(fastest(1, || run(&cl)));
     }
     let worst = misses.into_iter().max().unwrap();
+    eprintln!("FFI 入口 10 万根全量重算: {worst:?}");
     assert!(
         worst < Duration::from_millis(1000),
         "FFI 入口 10 万根全量重算耗时 {worst:?}（上限 1000ms）"

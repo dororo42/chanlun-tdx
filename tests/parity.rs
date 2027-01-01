@@ -95,8 +95,7 @@ fn parity_all_fixtures() {
         }
 
         // ---- 笔 ----
-        let fxs = collect_fractals(&ks);
-        let eps = build_strokes(&ks, &fxs);
+        let eps = build_strokes(&bars, &ks);
         let rust_bis: Vec<(usize, usize, i64, f64, f64)> = eps
             .windows(2)
             .map(|w| {
