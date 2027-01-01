@@ -1,8 +1,8 @@
 //! lib.rs — 通达信插件 DLL 入口（TDX PluginTCalcFuncInfo 协议）。
 //!
 //! 公式调用：`TDXDLL1(Mark, HIGH, LOW, CLOSE)`（Mark 见下表）。
-//! 首次调用全量重算管线，同一组输入的后续调用（一条公式最多 20 路）命中缓存，
-//! 缓存键 = (长度, 三路原始输入的全序列哈希)。
+//! 首次调用全量重算管线，同一组输入的后续调用（一条公式最多 20 路）命中缓存：
+//! 键是三路原始输入的逐位拷贝（哈希指纹只用于快速排除）。
 //!
 //! 入口层的三条防线：
 //! 1. 输入清洗：NaN/Inf/非正价格的 bar 剔除后再计算（见 `sanitize`）——防「输出错值」；
@@ -254,19 +254,14 @@ fn scatter(row: &[f32], idx: &[usize], n: usize, carry: bool) -> Vec<f32> {
     full
 }
 
-/// 缓存：以 (长度, 三路原始输入的全序列哈希) 为键。
-///
-/// 【为何哈希全序列】旧键 (长度 + 首末根哈希) 在「中间 K 线被修正而首末根不变」
-/// 的场景（交易所修正历史数据、数据源重传）会命中过期缓存输出错误结果；
-/// 全序列哈希 O(n) 成本相对毫秒级全量重算可忽略，换取确定性正确。
-/// 键取自**原始**输入（含非法 bar）：同一组输入恒得同一组输出。
-struct Cache {
-    key: (usize, u64),
-    outs: Outputs,
-}
+/// 缓存槽数上限；缓存总内存预算 [`CACHE_BUDGET`] 放不下时自动减槽（至少 1 槽）。
+const MAX_SLOTS: usize = 4;
+/// 缓存总内存预算：单槽 ≈ 输入拷贝 12 B/bar + 20 路输出 80 B/bar。
+/// 32 位通达信进程地址空间有限，几十万根K线时留 2~4 槽，再大就退回单槽。
+const CACHE_BUDGET: usize = 64 << 20;
 
-fn key_of(a: &[f32], b: &[f32], c: &[f32]) -> (usize, u64) {
-    // FNV-1a 64-bit。三路先混合成一个 64 位字再并入：依赖链上每根 K 线只剩一次乘法。
+/// 输入指纹（FNV-1a 64 位）：只用来**快速排除**，不是命中依据。
+fn fingerprint(a: &[f32], b: &[f32], c: &[f32]) -> u64 {
     const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
     const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
     let mut h = FNV_OFFSET;
@@ -276,31 +271,159 @@ fn key_of(a: &[f32], b: &[f32], c: &[f32]) -> (usize, u64) {
             ^ ((c[i].to_bits() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 17);
         h = (h ^ w).wrapping_mul(FNV_PRIME);
     }
-    (a.len(), h)
+    h
 }
 
-static CACHE: Mutex<Option<Cache>> = Mutex::new(None);
+/// 两段 f32 逐位相等（-0.0 ≠ +0.0、NaN 按载荷比较：输入位不同就当不同输入，宁可 miss）
+fn same_bits(x: &[f32], y: &[f32]) -> bool {
+    x.len() == y.len() && x.iter().zip(y).all(|(p, q)| p.to_bits() == q.to_bits())
+}
 
-/// 把 mark 对应的一行写进 `out`（命中缓存则直接拷贝，不分配）。
-fn fill_row(mark: usize, a: &[f32], b: &[f32], c: &[f32], out: &mut [f32]) {
-    let key = key_of(a, b, c);
-    // 锁中毒（上一次计算 panic）后无需清空：panic 发生在写入缓存之前，
-    // 旧内容连同旧键原样保留，下面的按键比较天然把它判为过期。
-    let mut guard = CACHE.lock().unwrap_or_else(|p| p.into_inner());
-    if !matches!(guard.as_ref(), Some(g) if g.key == key) {
-        *guard = Some(Cache {
-            key,
-            outs: compute_from_raw(a, b, c),
+/// 一个缓存条目
+struct Entry {
+    /// 输入指纹（快速排除用）
+    fp: u64,
+    /// 三路原始输入的逐位拷贝（a ‖ b ‖ c）
+    input: Box<[f32]>,
+    outs: Outputs,
+    /// 最近一次使用序号（LRU）
+    stamp: u64,
+}
+
+impl Entry {
+    /// 命中判定：输入**逐位相等**。指纹相同只是前提——只认指纹的话，哈希碰撞会把
+    /// 另一组数据的旧结果当命中输出（静默错值）；多一趟 O(n) 位比较换确定性正确。
+    fn matches(&self, a: &[f32], b: &[f32], c: &[f32], fp: u64) -> bool {
+        if self.fp != fp {
+            return false;
+        }
+        let n = a.len();
+        self.input.len() == 3 * n
+            && same_bits(&self.input[..n], a)
+            && same_bits(&self.input[n..2 * n], b)
+            && same_bits(&self.input[2 * n..], c)
+    }
+}
+
+/// 结果缓存：同一组原始输入（HIGH/LOW/CLOSE 三路）的 20 路输出只算一次，一条公式的
+/// 后续 19 路调用直接拷贝。键取自**原始**输入（含非法 bar）：同一组输入恒得同一组输出。
+///
+/// 多槽 LRU：通达信的界面线程与选股线程可能交替喂不同品种，单槽会互相挤掉、每一路都重算。
+struct Cache {
+    slots: Vec<Option<Entry>>,
+    tick: u64,
+}
+
+impl Cache {
+    const fn new() -> Self {
+        Cache {
+            slots: Vec::new(),
+            tick: 0,
+        }
+    }
+
+    /// 命中则返回条目（并刷新 LRU）
+    fn get(&mut self, a: &[f32], b: &[f32], c: &[f32]) -> Option<&Entry> {
+        let fp = fingerprint(a, b, c);
+        self.tick += 1;
+        let tick = self.tick;
+        let i = self
+            .slots
+            .iter()
+            .position(|e| e.as_ref().is_some_and(|e| e.matches(a, b, c, fp)))?;
+        let e = self.slots[i].as_mut().unwrap();
+        e.stamp = tick;
+        Some(e)
+    }
+
+    /// 写入一条结果；槽数按内存预算自适应。`n` 大到 3n 会溢出的输入不缓存。
+    fn put(&mut self, a: &[f32], b: &[f32], c: &[f32], outs: Outputs) {
+        let Some(n3) = a.len().checked_mul(3) else {
+            return;
+        };
+        let fp = fingerprint(a, b, c);
+        // 算的这段时间里别的线程可能已写入同一组输入：不重复占槽
+        if self
+            .slots
+            .iter()
+            .any(|e| e.as_ref().is_some_and(|e| e.matches(a, b, c, fp)))
+        {
+            return;
+        }
+        let per_slot = 92usize.saturating_mul(a.len()).max(1);
+        let cap = (CACHE_BUDGET / per_slot).clamp(1, MAX_SLOTS);
+        if self.slots.len() < cap {
+            self.slots.push(None);
+        } else if self.slots.len() > cap {
+            // 数据变长、预算放不下这么多槽：只留最近用过的 cap 个
+            let stamp = |e: &Option<Entry>| e.as_ref().map_or(0, |e| e.stamp);
+            self.slots.sort_by_key(|e| std::cmp::Reverse(stamp(e)));
+            self.slots.truncate(cap);
+        }
+        let pos = self
+            .slots
+            .iter()
+            .position(|e| e.is_none())
+            .unwrap_or_else(|| {
+                let stamp = |e: &Option<Entry>| e.as_ref().map_or(0, |e| e.stamp);
+                let mut pos = 0;
+                for i in 1..self.slots.len() {
+                    if stamp(&self.slots[i]) < stamp(&self.slots[pos]) {
+                        pos = i;
+                    }
+                }
+                pos
+            });
+        let mut input = Vec::new();
+        if input.try_reserve_exact(n3).is_err() {
+            return; // 缓存只是加速，存不下就不缓存
+        }
+        input.extend_from_slice(a);
+        input.extend_from_slice(b);
+        input.extend_from_slice(c);
+        self.tick += 1;
+        self.slots[pos] = Some(Entry {
+            fp,
+            input: input.into_boxed_slice(),
+            outs,
+            stamp: self.tick,
         });
     }
-    out.fill(0.0);
-    if let Some(row) = guard
-        .as_ref()
-        .and_then(|g| g.outs.data.get(mark.wrapping_sub(1)))
-    {
+}
+
+static CACHE: Mutex<Cache> = Mutex::new(Cache::new());
+
+/// 把 `outs` 里 mark 对应的一行拷进 `out`（先清零；mark 越界或行较短的部分保持 0）
+fn copy_row(outs: &Outputs, mark: usize, out: &mut [f32]) {
+    if let Some(row) = outs.data.get(mark.wrapping_sub(1)) {
         let m = row.len().min(out.len());
         out[..m].copy_from_slice(&row[..m]);
     }
+}
+
+/// 把 mark 对应的一行写进 `out`：命中缓存则锁内拷贝（零分配），否则锁外全量重算。
+fn fill_row(mark: usize, a: &[f32], b: &[f32], c: &[f32], out: &mut [f32]) {
+    out.fill(0.0);
+    // 锁中毒（持有锁时 panic）后直接接管内部状态：条目只在完整写入后才可见，无半截状态。
+    let hit = {
+        let mut cache = CACHE.lock().unwrap_or_else(|p| p.into_inner());
+        match cache.get(a, b, c) {
+            Some(e) => {
+                copy_row(&e.outs, mark, out);
+                true
+            }
+            None => false,
+        }
+    };
+    if hit {
+        return;
+    }
+    // 未命中：全量重算放在锁外——几十万根K线要上百毫秒，不能让一个品种的重算
+    // 挡住其它线程的命中与计算。
+    let outs = compute_from_raw(a, b, c);
+    copy_row(&outs, mark, out);
+    let mut cache = CACHE.lock().unwrap_or_else(|p| p.into_inner());
+    cache.put(a, b, c, outs);
 }
 
 /// TDX 计算函数签名：fn(DataLen, pfOUT, pfINa=HIGH, pfINb=LOW, pfINc=CLOSE)
@@ -827,32 +950,116 @@ mod tests {
         v
     }
 
-    /// 【回归】缓存键区分性：长度与首末根相同、中间不同的两条序列必须得到不同键。
+    /// 占位输出：用首格的 tag 标识条目来源
+    fn tagged(tag: f32) -> Outputs {
+        Outputs {
+            data: vec![vec![tag; 4]],
+        }
+    }
+
+    /// 【回归】缓存区分性：长度与首末根相同、中间不同的两条序列必须判为不同输入。
     /// （旧键 (长度+首末根哈希) 对此无法区分，会命中过期缓存——A-1 修复的防回归锚点）
     #[test]
-    fn cache_key_distinguishes_inner_changes() {
+    fn cache_distinguishes_inner_changes() {
         let b = synth_bars(300);
         let (hi, lo, cl) = to_raw(&b);
-        let mut cl2 = cl.clone();
-        // 只改中间一根（首末根与长度均不变）
-        cl2[150] += 1.5;
-        assert_ne!(
-            key_of(&hi, &lo, &cl),
-            key_of(&hi, &lo, &cl2),
-            "中间变化而首末根不变必须得到不同缓存键"
+        let mut cache = Cache::new();
+        cache.put(&hi, &lo, &cl, tagged(1.0));
+        assert_eq!(
+            cache.get(&hi, &lo, &cl).map(|e| e.outs.data[0][0]),
+            Some(1.0),
+            "同一组输入必须命中"
         );
+        // 只改中间一根（首末根与长度均不变）
+        let mut cl2 = cl.clone();
+        cl2[150] += 1.5;
+        assert!(cache.get(&hi, &lo, &cl2).is_none(), "中间变化必须判未命中");
         // 三路任一路变化都要能区分
         let mut hi2 = hi.clone();
         hi2[150] += 0.25;
-        assert_ne!(key_of(&hi, &lo, &cl), key_of(&hi2, &lo, &cl));
+        assert!(cache.get(&hi2, &lo, &cl).is_none());
         let mut lo2 = lo.clone();
         lo2[150] -= 0.25;
-        assert_ne!(key_of(&hi, &lo, &cl), key_of(&hi, &lo2, &cl));
-        // 确定性：同一组序列两次求键一致
-        assert_eq!(key_of(&hi, &lo, &cl), key_of(&hi.clone(), &lo, &cl));
-        // 空序列键稳定且不同长度键不同
-        assert_eq!(key_of(&[], &[], &[]), key_of(&[], &[], &[]));
-        assert_ne!(key_of(&hi[..299], &lo, &cl), key_of(&hi, &lo, &cl));
+        assert!(cache.get(&hi, &lo2, &cl).is_none());
+        // 长度不同不命中
+        assert!(cache.get(&hi[..299], &lo, &cl).is_none());
+    }
+
+    /// 【回归】指纹只负责快速排除：即使指纹相同，输入不同也必须判未命中——
+    /// 否则一次哈希碰撞就会把另一组数据的旧结果当命中输出（静默错值）。
+    #[test]
+    fn cache_hit_requires_bit_identical_input() {
+        let b = synth_bars(300);
+        let (hi, lo, cl) = to_raw(&b);
+        let mut cache = Cache::new();
+        cache.put(&hi, &lo, &cl, tagged(7.0));
+        let e = cache.get(&hi, &lo, &cl).unwrap();
+        // 人为制造「指纹相同」：直接拿条目自己的指纹去比对另一组输入
+        let fp = e.fp;
+        let mut cl2 = cl.clone();
+        cl2[150] += 1.5;
+        assert!(!e.matches(&hi, &lo, &cl2, fp));
+        assert!(e.matches(&hi, &lo, &cl, fp));
+        // 三路拷贝的边界：只改 b 路或 c 路同样能识别
+        let mut hi2 = hi.clone();
+        hi2[299] += 0.5;
+        assert!(!e.matches(&hi2, &lo, &cl, fp));
+        let mut lo2 = lo.clone();
+        lo2[0] -= 0.5;
+        assert!(!e.matches(&hi, &lo2, &cl, fp));
+        // +0.0 与 -0.0 输出相同但位不同：按「不同输入」处理（宁可 miss，不冒错值）
+        let (z, nz) = (vec![0.0f32; 50], vec![-0.0f32; 50]);
+        let mut cache = Cache::new();
+        cache.put(&z, &z, &z, tagged(1.0));
+        assert!(cache.get(&nz, &z, &z).is_none());
+        assert_eq!(cache.get(&z, &z, &z).map(|e| e.outs.data[0][0]), Some(1.0));
+    }
+
+    /// 【回归】多槽 LRU：交替喂不同品种互不挤掉；槽满后淘汰最久未用的。
+    #[test]
+    fn cache_lru_slots() {
+        let sets: Vec<_> = (0..7usize).map(|s| to_raw(&synth_bars(200 + s))).collect();
+        let tag = |cache: &mut Cache, s: usize| {
+            cache
+                .get(&sets[s].0, &sets[s].1, &sets[s].2)
+                .map(|e| e.outs.data[0][0])
+        };
+        let mut cache = Cache::new();
+        assert!(
+            cache.get(&sets[0].0, &sets[0].1, &sets[0].2).is_none(),
+            "空缓存"
+        );
+        for (s, set) in sets.iter().enumerate().take(6) {
+            cache.put(&set.0, &set.1, &set.2, tagged(s as f32 + 100.0));
+        }
+        // 300 根 × 92 B 远小于预算 → 用满 4 槽：最早放入的两组已被淘汰
+        assert_eq!(cache.slots.len(), MAX_SLOTS);
+        assert_eq!((tag(&mut cache, 0), tag(&mut cache, 1)), (None, None));
+        for s in 2..6usize {
+            let want = Some(s as f32 + 100.0);
+            assert_eq!(tag(&mut cache, s), want);
+        }
+        // 命中会刷新「最近使用」：再访问一次第 2 组后，最久未用的是第 3 组，
+        // 放入第 6 组应淘汰它
+        assert_eq!(tag(&mut cache, 2), Some(102.0));
+        cache.put(&sets[6].0, &sets[6].1, &sets[6].2, tagged(106.0));
+        assert_eq!(tag(&mut cache, 3), None, "应淘汰最久未用的第 3 组");
+        assert_eq!(tag(&mut cache, 2), Some(102.0));
+        assert_eq!(tag(&mut cache, 6), Some(106.0));
+    }
+
+    /// 【回归】槽数按内存预算自适应：单槽超出预算时退回单槽（交替输入会互相替换，
+    /// 但结果仍正确——由 tdx_concurrent_calls_are_isolated 覆盖）。
+    #[test]
+    fn cache_slot_count_follows_memory_budget() {
+        let n = CACHE_BUDGET / 92 + 1; // 单槽刚好超出预算
+        let (a, b, c) = (vec![10.0f32; n], vec![9.0f32; n], vec![9.5f32; n]);
+        let mut cache = Cache::new();
+        cache.put(&a, &b, &c, tagged(1.0));
+        cache.put(&c, &b, &a, tagged(2.0));
+        assert_eq!(cache.slots.len(), 1);
+        assert!(cache.get(&a, &b, &c).is_none());
+        assert_eq!(cache.get(&c, &b, &a).map(|e| e.outs.data[0][0]), Some(2.0));
     }
 
     /// 【回归】非法 bar（NaN/Inf/0/负价）必须剔除，而不是置 0 参与计算。
